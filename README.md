@@ -8,7 +8,7 @@ The game's own code is lifted mechanically. Windows and DirectX imports are repl
 |---|---|
 | Direct3D 9 | DXVK (d3d9) → Vulkan → NVK / OunceVK |
 | D3DX9 (effects, textures, preshaders) | Own implementation (`shims/d3dx9`) |
-| DirectSound / X3DAudio / ACM | SDL3 audio + own mixer |
+| XAudio2 / X3DAudio / ACM | SDL3 audio + own mixer (DirectSound is stubbed) |
 | Win32 window, messages, cursor | SDL3 |
 | Keyboard / mouse input | SDL3 gamepad mapped to the console control layout |
 | Bink video | FFmpeg `bink` / `binkaudio` |
@@ -51,7 +51,7 @@ You need:
 ### 1. Get the sources
 
 ```bash
-git clone --recurse-submodules <repository url> FEAR2-Recomp
+git clone --recurse-submodules https://github.com/Hostility554/FEAR2-Recomp.git
 cd FEAR2-Recomp
 ```
 
@@ -71,7 +71,7 @@ The Steam `FEAR2.exe` is wrapped with SteamStub. Unwrap **your own copy** with [
 ./tools/scripts/switch2_windows.ps1 -Target host
 ```
 
-Then lift each module (`<game>` is your game folder):
+Then lift each module. Run these from an MSYS2 shell in the repository; `<game>` is your game folder:
 
 ```bash
 R=build/host-msys/tools/recomp/recomp
@@ -96,10 +96,12 @@ $R lift generated-modules/clientfx.rebased.dll          --out generated-modules/
 ### 5. Build the NRO
 
 ```powershell
-./tools/scripts/switch2_windows.ps1 -Target game -GameDirectory "<game>"
+./tools/scripts/switch2_windows.ps1 -Target game
 ```
 
-The output is `build/package/switch2/FEAR2.nro`. A full rebuild of the generated code can take 10+ minutes.
+The output is `build/package/switch2/FEAR2.nro`. A full rebuild of the generated code can take 10+ minutes. The box-art icon isn't in the repository. To add one, put a 256x256 JPEG at `assets/fear2-icon.jpg` (`tools/scripts/make_switch_icon.ps1` makes one from a cover image); otherwise the NRO uses the default homebrew icon.
+
+If you change or re-lift any module, update the SHA-256 values in `tools/scripts/prepare_game.py` to match. The runtime rejects files that don't match the build.
 
 To check your toolchain and the GPU/audio path without game data, run `-Target probe`. It builds `fear2-switch2-gpu-test.nro`.
 
@@ -163,4 +165,4 @@ Joy-Con / Pro Controller work out of the box, using a console-style layout. In m
 
 ## Legal
 
-This repository contains no copyrighted game code or assets. F.E.A.R. 2: Project Origin is © Warner Bros. Entertainment / Monolith Productions. This is an unofficial fan project and is not affiliated with or endorsed by them or by Nintendo.
+The source code in this repository contains no game code or assets. Release builds contain machine code translated from the game's executables, and they need the original game data from your own copy to run. F.E.A.R. 2: Project Origin is © Warner Bros. Entertainment / Monolith Productions. This is an unofficial fan project and is not affiliated with or endorsed by them or by Nintendo.

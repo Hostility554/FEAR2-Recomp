@@ -71,7 +71,7 @@ See the [README](README.md) for the full sequence. In short:
 ./tools/scripts/switch2_windows.ps1 -Target libraries   # once: SDL3, OpenAL, FFmpeg, DXVK
 ./tools/scripts/switch2_windows.ps1 -Target host        # host recompiler
 # lift FEAR2.exe + the six DLLs (README step 4)
-./tools/scripts/switch2_windows.ps1 -Target game -GameDirectory "<game>"
+./tools/scripts/switch2_windows.ps1 -Target game
 ```
 
 Pass `-MsysRoot` and `-DevkitProDirectory` if MSYS2 isn't at

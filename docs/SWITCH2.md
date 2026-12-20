@@ -33,6 +33,7 @@ From a PowerShell prompt in this repository:
 # Build the host lifter; later lift your own PC v1.1 executable.
 ./tools/scripts/switch2_windows.ps1 -Target host
 ./tools/scripts/switch2_windows.ps1 -Target lift -GameDirectory 'C:/Games/FEAR 2'
+# (lifts FEAR2.exe.unpacked.exe if present; lift the six DLL modules as in README step 4)
 # Build and package the actual game once generated/sources.txt exists.
 ./tools/scripts/switch2_windows.ps1 -Target game
 ```
