@@ -1,0 +1,90 @@
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -984,6 +984,8 @@
+ 
+     void BindBlendFactor();
+ 
++    bool IsEqualDepthOverlay() const;
++
+     void BindDepthStencilState();
+ 
+     void BindDepthStencilReference();
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -1,4 +1,5 @@
+ #include "d3d9_device.h"
++#include <cstdlib>
+ 
+ #include "d3d9_annotation.h"
+ #include "d3d9_common_texture.h"
+@@ -2403,6 +2404,7 @@
+             }
+ 
+             m_dirty.set(D3D9DeviceDirtyFlag::DepthStencilState);
++            m_dirty.set(D3D9DeviceDirtyFlag::DepthBias);
+           }
+           break;
+ 
+@@ -2420,10 +2422,15 @@
+             }
+ 
+             m_dirty.set(D3D9DeviceDirtyFlag::DepthStencilState);
++            m_dirty.set(D3D9DeviceDirtyFlag::DepthBias);
+           }
+           break;
+ 
+         case D3DRS_ZFUNC:
++          m_dirty.set(D3D9DeviceDirtyFlag::DepthStencilState);
++          m_dirty.set(D3D9DeviceDirtyFlag::DepthBias);
++          break;
++
+         case D3DRS_TWOSIDEDSTENCILMODE:
+         case D3DRS_STENCILFAIL:
+         case D3DRS_STENCILZFAIL:
+@@ -7083,6 +7090,22 @@
+   }
+ 
+ 
++  // A depth test for equality without depth writes: a pass re-drawing geometry
++  // whose depth an earlier pass (usually with a different vertex shader) wrote.
++  bool D3D9DeviceEx::IsEqualDepthOverlay() const {
++#if defined(__SWITCH2__)
++    // Alpha-cut geometry only writes depth at surviving pixels. Relaxing
++    // EQUAL lets the light pass fill in the discarded part of the quad.
++    static const bool relax = [] {
++      const char* value = std::getenv("FEAR2_RELAX_EQUAL_DEPTH");
++      return value && value[0] == '1';
++    }();
++    if (!relax) return false;
++#endif
++    const auto& rs = m_state.renderStates;
++    return rs[D3DRS_ZENABLE] && !rs[D3DRS_ZWRITEENABLE] && rs[D3DRS_ZFUNC] == D3DCMP_EQUAL;
++  }
++
+   void D3D9DeviceEx::BindDepthStencilState() {
+     m_dirty.clr(D3D9DeviceDirtyFlag::DepthStencilState);
+ 
+@@ -7095,7 +7118,9 @@
+     state.setDepthTest(rs[D3DRS_ZENABLE]);
+     state.setDepthWrite(rs[D3DRS_ZWRITEENABLE]);
+     state.setStencilTest(stencil);
+-    state.setDepthCompareOp(DecodeCompareOp(D3DCMPFUNC(rs[D3DRS_ZFUNC])));
++    state.setDepthCompareOp(IsEqualDepthOverlay()
++      ? VK_COMPARE_OP_LESS_OR_EQUAL
++      : DecodeCompareOp(D3DCMPFUNC(rs[D3DRS_ZFUNC])));
+ 
+     DxvkStencilOp frontOp = { };
+ 
+@@ -7180,6 +7205,12 @@
+       }
+     }
+ 
++    // Pull equal-depth overlay passes forward by a few depth steps, so tiny
++    // position differences between their vertex shader and the one that laid
++    // down depth no longer reject every pixel.
++    if (IsEqualDepthOverlay())
++      depthBias -= 8.0f;
++
+     DxvkDepthBias biases;
+     biases.depthBiasConstant = depthBias;
+     biases.depthBiasSlope    = slopeScaledDepthBias;

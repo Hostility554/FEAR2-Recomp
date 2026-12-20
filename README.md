@@ -1,1 +1,145 @@
-# FEAR2-Recomp
+# F.E.A.R. 2 Recompiled
+
+Static recompilation of **F.E.A.R. 2: Project Origin** (PC, Steam v1.1) from 32-bit x86 to portable C, compiled natively for **Nintendo Switch 2 homebrew** (ARM64).
+
+The game's own code is lifted mechanically. Windows and DirectX imports are replaced with host implementations:
+
+| Original | Replacement |
+|---|---|
+| Direct3D 9 | DXVK (d3d9) → Vulkan → NVK / OunceVK |
+| D3DX9 (effects, textures, preshaders) | Own implementation (`shims/d3dx9`) |
+| DirectSound / X3DAudio / ACM | SDL3 audio + own mixer |
+| Win32 window, messages, cursor | SDL3 |
+| Keyboard / mouse input | SDL3 gamepad mapped to the console control layout |
+| Bink video | FFmpeg `bink` / `binkaudio` |
+| Steamworks (`steam_api.dll`) | Offline stub |
+| Winsock 1.1 (`WSOCK32.dll`) | BSD sockets |
+| MSVC 8 runtime (`msvcr80` / `msvcp80`) | Own shims (VC8 ABI layouts) |
+
+The engine is split over several modules, and each is lifted separately and linked at runtime: `FEAR2.exe`, `GameDatabase.dll`, `LTMemory.dll`, `StringEditRuntime.dll`, and the dynamically loaded `Game/GameClient.dll`, `Game/GameServer.dll` and `Game/ClientFX.fxd`.
+
+**No game data or executable is included. You need your own copy of the game.**
+
+Based on [Dirt-2-Recomp](https://github.com/XITRIX/Dirt-2-Recomp) by XITRIX: the recompiler, runtime and much of the shim layer come from that project.
+
+## Status
+
+**Playable on real Switch 2 hardware.** Levels load and render lit. Combat, physics, audio, saves and controller input (with Switch button prompts and optional aim assist) all work. It runs at about 30–35 FPS at 2560x1440 internal resolution, with dips in heavy combat and a short hitch at checkpoints.
+
+Known issues: lighting is too dark and red, motion blur uses a stopgap, bullet holes show a placeholder texture, and some FX inherit the wrong depth bias. See [HANDOVER.md](HANDOVER.md) for the full list and [docs/STATUS.md](docs/STATUS.md) for milestones.
+
+## Layout
+
+```
+tools/recomp/   host-side recompiler (PE loader, analysis, C code generator)
+runtime/        guest CPU context, memory, dispatch, SEH, threads, multi-module loader
+shims/          per-DLL import implementations (d3d9, d3dx9, kernel32, user32, msvcr80, ...)
+platform/       SDL3 host and Switch / Switch 2 glue
+third_party/    DXVK (submodule) and patches for DXVK, SDL3, etc.
+generated/      recompiler output for FEAR2.exe (not committed)
+generated-modules/  recompiler output for the DLLs (not committed)
+```
+
+## Building (Windows → Switch 2)
+
+You need:
+
+- **devkitPro** with `devkitA64` and the Switch 2 **ounce SDK** (`libounce`) installed into it.
+- A full **MSYS2** install (not devkitPro's bundled one) with CMake, Ninja, Meson, GCC, Git, Python, make, patch, pkgconf and the UCRT64 `glslang` package. Default location: `%USERPROFILE%\.fear2-tools\msys64`.
+- **Your own copy of the game**: F.E.A.R. 2: Project Origin, PC v1.1 (Steam).
+
+### 1. Get the sources
+
+```bash
+git clone --recurse-submodules <repository url> FEAR2-Recomp
+cd FEAR2-Recomp
+```
+
+### 2. Remove the Steam DRM from your executable
+
+The Steam `FEAR2.exe` is wrapped with SteamStub. Unwrap **your own copy** with [Steamless](https://github.com/atom0s/Steamless). This gives you `FEAR2.exe.unpacked.exe`. Use that file wherever `FEAR2.exe` is lifted below. If you lift the wrapped file, coverage will be very low and the instruction mix will look like garbage.
+
+### 3. Build the libraries (once)
+
+```powershell
+./tools/scripts/switch2_windows.ps1 -Target libraries -MsysRoot <msys64> -DevkitProDirectory <devkitPro>
+```
+
+### 4. Recompile the game
+
+```powershell
+./tools/scripts/switch2_windows.ps1 -Target host
+```
+
+Then lift each module (`<game>` is your game folder):
+
+```bash
+R=build/host-msys/tools/recomp/recomp
+$R lift "<game>/FEAR2.exe.unpacked.exe" --out generated \
+    --entries tools/recomp/config/entries.txt --hooks tools/recomp/config/hooks.txt --include-dead
+
+# The satellite DLLs share a preferred base, so they're rebased to fixed, non-overlapping addresses first
+python tools/scripts/pe_rebase.py "<game>/ltmemory.dll"              generated-modules/ltmemory.rebased.dll          0x10100000
+python tools/scripts/pe_rebase.py "<game>/stringeditruntime.dll"     generated-modules/stringeditruntime.rebased.dll 0x10200000
+python tools/scripts/pe_rebase.py "<game>/Game/GameClient.dll"       generated-modules/gameclient.rebased.dll        0x10300000
+python tools/scripts/pe_rebase.py "<game>/Game/GameServer.dll"       generated-modules/gameserver.rebased.dll        0x10600000
+python tools/scripts/pe_rebase.py "<game>/Game/ClientFX.fxd"         generated-modules/clientfx.rebased.dll          0x10A00000
+
+$R lift "<game>/GameDatabase.dll"                       --out generated-modules/gamedatabase      --module gamedatabase      --include-dead
+$R lift generated-modules/ltmemory.rebased.dll          --out generated-modules/ltmemory          --module ltmemory          --include-dead
+$R lift generated-modules/stringeditruntime.rebased.dll --out generated-modules/stringeditruntime --module stringeditruntime --include-dead
+$R lift generated-modules/gameclient.rebased.dll        --out generated-modules/gameclient        --module gameclient        --include-dead
+$R lift generated-modules/gameserver.rebased.dll        --out generated-modules/gameserver        --module gameserver        --include-dead
+$R lift generated-modules/clientfx.rebased.dll          --out generated-modules/clientfx          --module clientfx          --include-dead
+```
+
+### 5. Build the NRO
+
+```powershell
+./tools/scripts/switch2_windows.ps1 -Target game -GameDirectory "<game>"
+```
+
+The output is `build/package/switch2/FEAR2.nro`. A full rebuild of the generated code can take 10+ minutes.
+
+To check your toolchain and the GPU/audio path without game data, run `-Target probe`. It builds `fear2-switch2-gpu-test.nro`.
+
+## Installing on the Switch 2
+
+Put everything on the SD card like this:
+
+```
+sdmc:/switch/fear2/FEAR2.nro
+sdmc:/switch/fear2/FEAR 2/                      <- your full game folder (all .Arch01 files, Game/, ...)
+sdmc:/switch/fear2/FEAR 2/FEAR2.exe             <- the UNWRAPPED exe, renamed to FEAR2.exe
+sdmc:/switch/fear2/FEAR 2/ltmemory.rebased.dll
+sdmc:/switch/fear2/FEAR 2/stringeditruntime.rebased.dll
+sdmc:/switch/fear2/FEAR 2/Game/gameclient.rebased.dll
+sdmc:/switch/fear2/FEAR 2/Game/gameserver.rebased.dll
+sdmc:/switch/fear2/FEAR 2/Game/clientfx.rebased.dll
+```
+
+The `*.rebased.dll` files are the ones from `generated-modules/` (step 4). The runtime loads them by these names. The stock DLLs are not used.
+
+The game data takes about 13.5 GB. FAT32 and exFAT both work. Launch from the homebrew loader (Kaihen).
+
+The game creates these files and folders in `sdmc:/switch/fear2/`:
+
+- `fear2.log` / `fear2.prev.log`: logs. Read these first if something goes wrong.
+- `C/Users/Player/Documents/...`: settings and saves.
+- `env.txt` (optional): `KEY=VALUE` runtime switches, e.g. `FEAR2_AIM_ASSIST_PERCENT=60`, `RECOMP_TRACE=1`.
+
+### Controls
+
+Joy-Con / Pro Controller work out of the box, using a console-style layout. In menus, the left stick and D-pad navigate, **B** confirms and **A** goes back. **Minus** opens the PDA in gameplay.
+
+**Plus + Minus** opens the Quick Settings panel. It has aim assist strength, look speed, an FPS counter, optional frame generation, input record/replay and GPU capture. Settings save when the panel closes.
+
+## Debugging
+
+- The homebrew loader does not report hard CPU faults. If the log stops with no `FATAL` line, the game crashed silently. Disassemble from the last logged return address with `recomp disasm <exe> <hex addr> [count]`. `RECOMP_TRACE=1` logs every shim call's return address.
+- `recomp analyze <exe> --out generated` writes `generated/analysis.md`, with function coverage, jump tables and import call sites.
+- More detail: [HANDOVER.md](HANDOVER.md) (pitfalls, runtime switches, open issues), [docs/DEVLOG.md](docs/DEVLOG.md) (hardware-test log), [docs/SWITCH2.md](docs/SWITCH2.md) (toolchain and memory backend).
+
+## Legal
+
+This repository contains no copyrighted game code or assets. F.E.A.R. 2: Project Origin is © Warner Bros. Entertainment / Monolith Productions. This is an unofficial fan project and is not affiliated with or endorsed by them or by Nintendo.

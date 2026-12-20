@@ -1,0 +1,13 @@
+--- a/src/dxvk/shaders/dxvk_present_common.glsl
++++ b/src/dxvk/shaders/dxvk_present_common.glsl
+@@ -90,6 +90,10 @@
+
+
+ vec4 sc_rgb_to_output(vec4 color) {
++  // Keep presented images opaque: the Switch layer compositor may honour
++  // swapchain alpha, and D3D9 A8R8G8B8 back buffers often hold alpha 0.
++  color.a = 1.0f;
++
+   if (c_gamma) {
+     // If we need to apply a gamma curve, convert to sRGB, perform
+     // the lookup, and then convert back to scRGB as necessary

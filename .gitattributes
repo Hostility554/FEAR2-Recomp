@@ -1,0 +1,4 @@
+# Shell scripts run under MSYS2/Linux bash and must keep LF endings
+*.sh text eol=lf
+# Patches are applied byte-for-byte
+*.patch -text

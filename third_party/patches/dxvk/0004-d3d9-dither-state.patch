@@ -1,0 +1,16 @@
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index d060498..005180d 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -2461,6 +2461,11 @@ namespace dxvk {
+           m_dirty.set(D3D9DeviceDirtyFlag::RasterizerState);
+           break;
+ 
++        case D3DRS_DITHERENABLE:
++          // FEAR2 uses 8-bit-per-channel render targets; dithering has no
++          // visible effect on that path.
++          break;
++
+         case D3DRS_CLIPPLANEENABLE:
+           if (!Value != !oldValue)
+             m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
