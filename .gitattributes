@@ -2,3 +2,5 @@
 *.sh text eol=lf
 # Patches are applied byte-for-byte
 *.patch -text
+# Windows batch files need CRLF
+*.bat text eol=crlf

@@ -108,7 +108,11 @@ To check your toolchain and the GPU/audio path without game data, run `-Target p
 You need the NRO (from [Releases](https://github.com/Hostility554/FEAR2-Recomp/releases), or your own build) and **your own Steam copy of F.E.A.R. 2 (PC v1.1)**. The SD card needs about 13.5 GB free; FAT32 and exFAT both work.
 
 1. **Remove the Steam DRM.** Open `FEAR2.exe` from your game folder in [Steamless](https://github.com/atom0s/Steamless) and click **Unpack File**. This writes `FEAR2.exe.unpacked.exe` next to it and leaves the original alone.
-2. **Run the setup script.** It needs [Python 3.8+](https://www.python.org/downloads/) and nothing else. Download [`prepare_game.py`, `pe_rebase.py` and `extract_fear2_shaderlib.py`](tools/scripts/) into one folder, or clone the repo, then run:
+2. **Run the setup script.** It needs [Python 3.8+](https://www.python.org/downloads/) and nothing else.
+
+   **Easiest (Windows):** download `FEAR2-installer-<version>.zip` from [Releases](https://github.com/Hostility554/FEAR2-Recomp/releases) and extract it. Put the SD card in your PC and double-click `prepare_game.bat`. Then drag your game folder into the window and type the SD card drive. The installer includes the NRO and copies it too.
+
+   **Command line:** use the scripts in [`tools/scripts/`](tools/scripts/) (`prepare_game.py`, `pe_rebase.py`, `extract_fear2_shaderlib.py`):
 
    ```
    python prepare_game.py "C:\Program Files (x86)\Steam\steamapps\common\FEAR 2" E:\ --nro FEAR2.nro
