@@ -105,22 +105,39 @@ To check your toolchain and the GPU/audio path without game data, run `-Target p
 
 ## Installing on the Switch 2
 
-Put everything on the SD card like this:
+You need the NRO (from [Releases](https://github.com/Hostility554/FEAR2-Recomp/releases), or your own build) and **your own Steam copy of F.E.A.R. 2 (PC v1.1)**. The SD card needs about 13.5 GB free; FAT32 and exFAT both work.
+
+1. **Remove the Steam DRM.** Open `FEAR2.exe` from your game folder in [Steamless](https://github.com/atom0s/Steamless) and click **Unpack File**. This writes `FEAR2.exe.unpacked.exe` next to it and leaves the original alone.
+2. **Run the setup script.** It needs [Python 3.8+](https://www.python.org/downloads/) and nothing else. Download [`prepare_game.py`, `pe_rebase.py` and `extract_fear2_shaderlib.py`](tools/scripts/) into one folder, or clone the repo, then run:
+
+   ```
+   python prepare_game.py "C:\Program Files (x86)\Steam\steamapps\common\FEAR 2" E:\ --nro FEAR2.nro
+   ```
+
+   Replace `E:\` with your SD card, or with any folder whose `switch` subfolder you'll copy to the card later. The script:
+   - copies the game data;
+   - adds the unwrapped `FEAR2.exe`;
+   - generates the six module files the port loads (`GameDatabase.dll` and the `*.rebased.dll` files);
+   - extracts the shader library;
+   - checks every generated file against the exact build the NRO was compiled from.
+
+   It never modifies your game folder. If the game data is already on the card, add `--no-copy` to write only the generated files.
+3. **Launch** `FEAR2.nro` from the homebrew loader (Kaihen).
+
+The result on the card:
 
 ```
 sdmc:/switch/fear2/FEAR2.nro
-sdmc:/switch/fear2/FEAR 2/                      <- your full game folder (all .Arch01 files, Game/, ...)
-sdmc:/switch/fear2/FEAR 2/FEAR2.exe             <- the UNWRAPPED exe, renamed to FEAR2.exe
+sdmc:/switch/fear2/FEAR 2/                      <- game data (.Arch01 files, Game/, ...)
+sdmc:/switch/fear2/FEAR 2/FEAR2.exe             <- unwrapped exe
+sdmc:/switch/fear2/FEAR 2/GameDatabase.dll
 sdmc:/switch/fear2/FEAR 2/ltmemory.rebased.dll
 sdmc:/switch/fear2/FEAR 2/stringeditruntime.rebased.dll
 sdmc:/switch/fear2/FEAR 2/Game/gameclient.rebased.dll
 sdmc:/switch/fear2/FEAR 2/Game/gameserver.rebased.dll
 sdmc:/switch/fear2/FEAR 2/Game/clientfx.rebased.dll
+sdmc:/switch/fear2/FEAR 2/Game/shaders/...      <- extracted Loki shader library
 ```
-
-The `*.rebased.dll` files are the ones from `generated-modules/` (step 4). The runtime loads them by these names. The stock DLLs are not used.
-
-The game data takes about 13.5 GB. FAT32 and exFAT both work. Launch from the homebrew loader (Kaihen).
 
 The game creates these files and folders in `sdmc:/switch/fear2/`:
 
