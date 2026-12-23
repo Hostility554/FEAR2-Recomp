@@ -25,6 +25,7 @@ struct Decoder {
     uint32_t tag, channels, block;
     mp3dec_t mp3{};
     std::vector<uint8_t> pending;
+    std::vector<uint8_t> pcm;   // decoded MP3 audio that did not fit the caller's buffer yet
 };
 std::mutex codec_mu;
 std::unordered_map<uint32_t,Decoder> streams;
@@ -95,12 +96,25 @@ STDCALL(msacm32, acmStreamOpen, 8) {
     std::lock_guard lock(codec_mu);
     auto& s=streams[++next_stream];
     s.tag=tag; s.channels=ch; s.block=block;
+    {
+        static unsigned logged = 0;
+        if (logged++ < 40)
+            rt::log("ACM: stream %08X open tag %u ch %u rate %u block %u avg-bytes %u", next_stream, tag, ch,
+                    rd32(a[2]+4), block, rd32(a[2]+8));
+    }
     mp3dec_init(&s.mp3);
     wr32(a[0],next_stream);
     return 0;
 }
 STDCALL(msacm32, acmStreamClose, 2) {
     std::lock_guard lock(codec_mu);
+    {
+        auto it = streams.find(a[0]);
+        static unsigned logged = 0;
+        if (it != streams.end() && (!it->second.pending.empty() || !it->second.pcm.empty()) && logged++ < 200)
+            rt::log("ACM: stream %08X closed with %u undecoded MP3 bytes, %u decoded bytes not delivered", a[0],
+                    unsigned(it->second.pending.size()), unsigned(it->second.pcm.size()));
+    }
     streams.erase(a[0]);
     return 0;
 }
@@ -138,12 +152,27 @@ STDCALL(msacm32, acmStreamConvert, 3) {
         out=used=std::min(n,cap);
         std::memmove(rt::host_ptr(dst),rt::host_ptr(src),out);
     } else if (s.tag==85) {
+        // 2026-12-24: the engine feeds 512 source bytes per call into an 8 KB buffer. Decoding only whole frames
+        // that fit (1 stereo frame = 4608 bytes) fell behind on 112 kbps stereo dialogue: ~10-16 KB of MP3 (0.7-1.1 s,
+        // the last words) was still undecoded when the stream closed. Carry decoded audio over and always fill the
+        // caller's buffer.
         auto& bytes=s.pending;
-        if (a[2]&0x10) { bytes.clear(); mp3dec_init(&s.mp3); }
+        auto& carry=s.pcm;
+        if (a[2]&0x10) { bytes.clear(); carry.clear(); mp3dec_init(&s.mp3); }
         bytes.insert(bytes.end(),rt::host_ptr(src),rt::host_ptr(src)+n);
         used=n;
+        const uint32_t align=2*s.channels;
+        auto drain=[&] {
+            uint32_t k=uint32_t(std::min<size_t>(carry.size(),cap-out));
+            k-=k%align;
+            if (!k) return;
+            std::memcpy(rt::host_ptr(dst+out),carry.data(),k);
+            carry.erase(carry.begin(),carry.begin()+k);
+            out+=k;
+        };
+        drain();
         int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
-        while (bytes.size()>=4 && cap-out>=2304*s.channels) {
+        while (carry.empty() && cap-out>=align && bytes.size()>=4) {
             mp3dec_frame_info_t info{};
             auto previous=s.mp3;
             int frames=mp3dec_decode_frame(&s.mp3,bytes.data(),int(bytes.size()),pcm,&info);
@@ -151,12 +180,12 @@ STDCALL(msacm32, acmStreamConvert, 3) {
             if (!info.frame_bytes) break;
             bytes.erase(bytes.begin(),bytes.begin()+info.frame_bytes);
             if (frames && info.channels==int(s.channels)) {
-                unsigned size=frames*s.channels*2;
-                std::memcpy(rt::host_ptr(dst+out),pcm,size);
-                out+=size;
+                const auto* p8=reinterpret_cast<const uint8_t*>(pcm);
+                carry.insert(carry.end(),p8,p8+frames*align);
+                drain();
             }
         }
-        if (bytes.size()>16384) { bytes.clear(); return unsupported; }
+        if (bytes.size()>65536) { bytes.clear(); carry.clear(); return unsupported; }
     } else {
         const uint32_t ch=s.channels;
         while (n-used>=s.block && cap-out>=4*s.block-14*ch) {

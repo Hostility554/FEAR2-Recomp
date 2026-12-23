@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 struct Stats {
     std::atomic<unsigned> starts{0}, peak{0}, delayUs{0}, gapUs{0}, late{0}, errors{0};
+    std::atomic<unsigned> windowGapUs{0}, callbackUs{0}, pulls{0}, direct{0};
     static void high(std::atomic<unsigned>& dst, unsigned n) {
         auto prev=dst.load(std::memory_order_relaxed);
         while (n>prev && !dst.compare_exchange_weak(prev,n,std::memory_order_relaxed)) {}
@@ -79,6 +80,12 @@ class Channel {
 public:
     std::atomic<float> gain{1}, ratio{1};
     std::atomic<uint64_t> consumed{0};
+    // Times the mixer found this playing voice empty after it had played data (mid-line underruns).
+    std::atomic<unsigned> starved{0};
+    // Set when the guest destroyed this voice but its last audio may finish (dialogue tails):
+    // the mixer keeps playing it and drops the channel once it runs out.
+    std::atomic<bool> drain{false};
+    bool empty() { std::lock_guard lock(mu); return read==write; }
     Channel(unsigned ch,unsigned width,unsigned hz)
         : channels(ch),bits(width),rate(hz),stride(ch*width/8) {}
 
@@ -115,7 +122,10 @@ public:
     // No guest calls, SDL calls or memory allocations while mixing.
     bool render(float* dst,unsigned n,unsigned outputRate,Time now,Stats& stats) {
         std::lock_guard lock(mu);
-        if (!playing || read==write) return false;
+        if (!playing || read==write) {
+            if (playing && retired) starved.fetch_add(1,std::memory_order_relaxed);
+            return false;
+        }
         if (ready!=Time{}) {
             ++stats.starts;
             Stats::high(stats.delayUs,Stats::elapsed(ready,now));
@@ -128,6 +138,21 @@ public:
             if (phase<limit) {
                 const unsigned take=unsigned(std::min<uint64_t>(n,1+(limit-phase-1)/step));
                 if (!volume) phase+=take*step;
+                else if (bits==16 && channels<=2 && step==unit && uint32_t(phase)==0) {
+                    // Exact sample positions. Avoid resampling and reading the
+                    // following block on same-rate effects and dialogue.
+                    const auto* src=buffers[read%64].data.data()+(phase>>32)*stride;
+                    if (channels==1) {
+                        for (unsigned i=0;i<take;i++) {
+                            const float v=sample<16>(src+2*i)*volume;
+                            dst[2*i]+=v; dst[2*i+1]+=v;
+                        }
+                    } else {
+                        for (unsigned i=0;i<2*take;i++) dst[i]+=sample<16>(src+2*i)*volume;
+                    }
+                    phase+=take*unit;
+                    stats.direct.fetch_add(1,std::memory_order_relaxed);
+                }
                 else if (bits==16) {
                     if (channels==1) add<16,true>(dst,take,step,volume);
                     else add<16,false>(dst,take,step,volume);
@@ -180,6 +205,7 @@ public:
         if (previousFrames) {
             const auto gap=Stats::elapsed(last,now);
             Stats::high(stats.gapUs,gap);
+            Stats::high(stats.windowGapUs,gap);
             if (uint64_t(gap)*hz>uint64_t(previousFrames)*1600000) ++stats.late;
         }
         last=now; previousFrames=frames;
@@ -192,8 +218,18 @@ public:
         }
         unsigned active=0;
         const auto now=Clock::now();
-        for (auto& v:snapshot) active+=v->render(dst,frames,rate,now,stats);
+        bool drained=false;
+        for (auto& v:snapshot) {
+            active+=v->render(dst,frames,rate,now,stats);
+            if (v->drain.load(std::memory_order_relaxed) && v->empty()) drained=true;
+        }
         snapshot.clear();
+        if (drained) {
+            std::lock_guard lock(mu);
+            voices.erase(std::remove_if(voices.begin(),voices.end(),[](const std::shared_ptr<Channel>& v) {
+                return v->drain.load(std::memory_order_relaxed) && v->empty();
+            }),voices.end());
+        }
         Stats::high(stats.peak,active);
         // Mix first, then limit the stereo pair together. Never clip after
         // each gunshot or change the stereo balance during overlapping hits.

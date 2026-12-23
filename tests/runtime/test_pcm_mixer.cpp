@@ -66,6 +66,28 @@ int main() {
     assert(v->consumed==0);
     mix.detach(v);
 
+    for (unsigned ch : {1u,2u}) {
+        auto direct=std::make_shared<Channel>(ch,16,44100);
+        pcm::Stats stats;
+        int16_t samples[]={-32768,32767,16384,-16384,0,12,-14,937};
+        for (int i=0;i<2;i++) assert(direct->put(reinterpret_cast<uint8_t*>(samples),sizeof(samples)));
+        direct->start(true);
+        direct->gain=.5f;
+        std::fill_n(out,32,0.f);
+        assert(direct->render(out,16/ch,44100,pcm::Clock::now(),stats));
+        for (unsigned i=0;i<16/ch;i++)
+            for (unsigned lane=0;lane<2;lane++)
+                assert(out[2*i+lane]==samples[(ch*i+(ch==2?lane:0))%8]/65536.f);
+        assert(direct->consumed==32 && stats.direct==2);
+        assert(direct->put(reinterpret_cast<uint8_t*>(samples),sizeof(samples)));
+        direct->ratio=.5f;
+        assert(direct->render(out,1,44100,pcm::Clock::now(),stats));
+        direct->ratio=1;
+        assert(direct->render(out,1,44100,pcm::Clock::now(),stats));
+        assert(stats.direct==2); // fractional phase must still interpolate
+    }
+    puts("PASS: 44.1 kHz direct mono/stereo, block boundaries and fractional phase");
+
     auto stereo=std::make_shared<Channel>(2,32,44100);
     float input[2]={.5f,-.25f};
     for (int i=0;i<64;++i) assert(stereo->put(reinterpret_cast<uint8_t*>(input),8));

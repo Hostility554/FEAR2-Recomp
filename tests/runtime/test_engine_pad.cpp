@@ -43,7 +43,8 @@ void log(const char*, ...) {}
 bool guest_span_backed(uint32_t p, uint32_t n) {
     return p && p <= sizeof(memory) && n <= sizeof(memory)-p;
 }
-recomp_fn lookup(uint32_t addr) { return dispatch.at(addr); }
+// Like the runtime: unknown addresses are not lifted functions (nullptr).
+recomp_fn lookup(uint32_t addr) { auto it = dispatch.find(addr); return it == dispatch.end() ? nullptr : it->second; }
 recomp_fn override_function(uint32_t addr, recomp_fn f) {
     auto orig = lookup(addr); dispatch[addr] = f; return orig;
 }
@@ -75,6 +76,7 @@ void controller_key(unsigned key, unsigned, bool held) {
 void controller_mouse(unsigned m, int x, int, int w) { mouse=m; motion=x; wheel=w; }
 }
 #include "switch_settings.h"
+extern "C" { unsigned fear2_perf_generation=1; unsigned fear2_experiment_bits=FEAR2_EXP_DEFAULT; unsigned fear2_geom_gen=0; unsigned fear2_relaxed_loads=0; }
 #define __SWITCH2__ 1
 #include "pump.inc"
 #undef __SWITCH2__
@@ -193,50 +195,26 @@ int main(int argc, char** argv) {
     sticks[0]={0,-25000}; pump(0); assert(!keys[37] && keys[40]);
     controller_focus=false; pump(0); assert(!keys[40]);
     controller_focus=true; sticks[0]={}; pump(0);
-    {
-        using namespace switch_ui;
-        auto tapKey=[](uint64_t k){ pump(k); pump(0); };
-        const auto chord=HidNpadButton_Plus|HidNpadButton_Minus;
-        tapKey(chord);
-        selected=ReplayRoute; tapKey(HidNpadButton_A);
-        assert(switch_ui::open && tape.result==InputTape::ReadError);
-        selected=RecordRoute; tapKey(HidNpadButton_A);
-        assert(!switch_ui::open && tape.mode==InputTape::Recording);
-        pump(0);
-        sticks[0]={24500,0}; sticks[1]={25000,0}; pump(HidNpadButton_B);
-        assert(keys[13] && keys[39] && motion>0);
-        sticks[0]={}; sticks[1]={}; tapKey(chord);
-        assert(tape.result==InputTape::Stored && !keys[13] && !keys[39]);
-        selected=Controller; tapKey(HidNpadButton_A); tapKey(HidNpadButton_B);
-        pump(HidNpadButton_B); assert(!keys[13] && !controllerEnabled); pump(0);
-        tapKey(chord); selected=ReplayRoute; tapKey(HidNpadButton_A);
-        assert(tape.mode==InputTape::Playing);
-        // Extend this short route for a live intervention and resume.
-        const auto originalDuration=tape.duration;
-        tape.duration=200;
-        pump(HidNpadButton_Minus,1); pump(0,1);
-        assert(tape.mode==InputTape::Manual && !keys[27]);
-        pump(HidNpadButton_B,7000); assert(keys[13]);
-        pump(0); assert(!keys[13]);
-        tapKey(HidNpadButton_Minus);
-        assert(tape.mode==InputTape::Playing && !keys[27]);
-        assert(now-tape.start==1);
-        tape.duration=originalDuration;
-        sticks[1]={-28000,0}; pump(HidNpadButton_A,1); assert(!keys[27] && !motion);
-        pump(0); assert(keys[13] && keys[39] && motion>0);
-        pump(0); assert(tape.mode==InputTape::Idle && !keys[13] && !keys[39] && !motion);
-        sticks[1]={}; pump(0);
-        tapKey(chord); selected=Controller; tapKey(HidNpadButton_A);
-        selected=ReplayRoute; tapKey(HidNpadButton_A); pump(0); tapKey(chord);
-        assert(switch_ui::open && tape.result==InputTape::Stopped && controllerEnabled);
-        tapKey(HidNpadButton_B);
-    }
+    // RECORD/REPLAY INPUT rows were removed from the overlay (2026-12-23); the old block left the pad live.
+    switch_ui::controllerEnabled=true;
     // Simulate the continue screen with Space bound and then the full game.
     const unsigned all=rd32(set+24);
     wr32(set,record+6*32); wr32(set+24,1);
     frame(); frame();
     sticks[0]={0,-23000}; pump(HidNpadButton_B); frame(); expect(32,true);
     assert(keys[40] && !keys[13] && !keys['S']);
+    // Engine input reset while the button is still held (it resets devices on
+    // a render mode change): the held button must not re-fire as a new press,
+    // and it works normally after a release.
+    {
+        X86 r{}; r.esp=stack; r.ecx=rd32(clt+12);
+        push32(&r,0); recomp_call(&r, rd32(rd32(r.ecx)+0x28));
+        assert(r.esp==stack);
+    }
+    pump(HidNpadButton_B); frame(); assert(changes.empty());
+    pump(HidNpadButton_B); frame(); assert(changes.empty());
+    pump(0); frame(); assert(changes.empty());
+    pump(HidNpadButton_B); frame(); expect(32,true);
     wr32(set,record); wr32(set+24,all);
     frame(); frame(); pump(HidNpadButton_B); frame();
     assert(!keys[40] && !keys[32] && !keys['S']);
@@ -248,33 +226,115 @@ int main(int argc, char** argv) {
     pump(HidNpadButton_Minus|HidNpadButton_Plus,800); pump(HidNpadButton_Plus); pump(0); frame();
     assert(!captures && switch_ui::open && !presses[27] && changes.empty());
     auto tap=[](uint64_t key) { pump(key); pump(0); };
-    const auto first=percent==100 ? HidNpadButton_Left : HidNpadButton_Right;
-    tap(first); assert(switch_ui::aim==(percent==100 ? 95 : percent+5));
-    tap(first==HidNpadButton_Right ? HidNpadButton_Left : HidNpadButton_Right);
-    assert(switch_ui::aim==percent);
-    tap(HidNpadButton_Down); tap(HidNpadButton_A); assert(!switch_ui::tracking);
-    tap(HidNpadButton_A); assert(switch_ui::tracking);
+    // AIM ASSIST preset row (2026-12-24): Left/Right step LOW/STANDARD/HIGH, A cycles; the preset sets the
+    // shot-bend percentage and snap/tracking. Restore the scenario's exact percentage for the checks below.
+    const int startLevel=switch_ui::assistLevel;
+    assert(startLevel==switch_ui::nearestAssist(percent));
+    tap(HidNpadButton_Left); tap(HidNpadButton_Left);
+    assert(switch_ui::assistLevel==switch_ui::AssistLow && switch_ui::aim==15 && !switch_ui::tracking);
+    tap(HidNpadButton_Right);
+    assert(switch_ui::assistLevel==switch_ui::AssistStandard && switch_ui::aim==40 && switch_ui::tracking);
+    tap(HidNpadButton_Right); tap(HidNpadButton_Right);
+    assert(switch_ui::assistLevel==switch_ui::AssistHigh && switch_ui::aim==95 && switch_ui::tracking);
+    tap(HidNpadButton_A); assert(switch_ui::assistLevel==switch_ui::AssistLow);
+    switch_ui::applyAssist(startLevel);
+    switch_ui::aim=percent; switch_ui::tracking=true;
     sticks[0].y=-23000; pump(0); sticks[0]={}; pump(0);
     assert(switch_ui::selected==switch_ui::Look);
     tap(HidNpadButton_Right); assert(switch_ui::look==105);
     tap(HidNpadButton_Left); tap(HidNpadButton_Down);
     tap(HidNpadButton_A); assert(switch_ui::counter);
     tap(HidNpadButton_Down);
-    assert(switch_ui::selected==switch_ui::Generation && !switch_ui::generation);
-    tap(HidNpadButton_A); assert(switch_ui::generation);
-    tap(HidNpadButton_Left); assert(!switch_ui::generation);
-    tap(HidNpadButton_Right); assert(switch_ui::generation);
+    // FRAME GENERATION removed 2026-12-24; CONTROLLER follows FPS COUNTER.
+    assert(switch_ui::selected==switch_ui::Controller);
     pump(HidNpadButton_Up|HidNpadButton_ZR); frame(); assert(changes.empty() && mouse==0);
     pump(0); tap(HidNpadButton_B); frame();
     assert(!switch_ui::open && !keys[27] && !keys[32] && changes.empty());
     pump(HidNpadButton_Plus); pump(HidNpadButton_Plus|HidNpadButton_Minus); pump(0);
     assert(switch_ui::open && !presses[27] && !captures);
     tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::Dump);
+    tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::Mark);
+    tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::AutoTest && switch_ui::autoStage==0);
+    // Pressing A on AUTO TEST starts it and closes the panel; reopen and come back.
+    tap(HidNpadButton_A); assert(switch_ui::autoStage==1 && !switch_ui::open);
+    switch_ui::stopAutoTest(); assert(switch_ui::autoStage==0);
+    pump(HidNpadButton_Plus); pump(HidNpadButton_Plus|HidNpadButton_Minus); pump(0);
+    assert(switch_ui::open && switch_ui::selected==switch_ui::Assist);
+    tap(HidNpadButton_Up); tap(HidNpadButton_Up); tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::AutoTest);
+    tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::MotionBlur && !visual::motion_blur);
+    tap(HidNpadButton_A); assert(visual::motion_blur);
+    tap(HidNpadButton_Left); assert(!visual::motion_blur);
+    tap(HidNpadButton_Right); assert(visual::motion_blur);
+    tap(HidNpadButton_A); assert(!visual::motion_blur);
+    tap(HidNpadButton_Down); tap(HidNpadButton_Down); assert(switch_ui::selected==switch_ui::Mark);
+    tap(HidNpadButton_A); frame();
+    assert(!switch_ui::open && switch_ui::marks==1 && switch_ui::notice==switch_ui::Marked && changes.empty());
+    pump(HidNpadButton_Plus); pump(HidNpadButton_Plus|HidNpadButton_Minus); pump(0);
+    assert(switch_ui::open && !presses[27] && !captures);
+    // CPU MODE, NATIVE PHYSICS and CPU PROFILING rows removed 2026-12-24: the settings stay on from env.txt and
+    // the FAST/BASE compare logic (used by AUTO TEST) is exercised directly.
+    assert(combat::native() && combat::profile() && fear2_perf_mode()==1);
+    switch_ui::selectCpu(3); assert(switch_ui::cpuChoice()==3);
+    unsigned state=switch_ui::nextCpuWindow(fear2_perf_state(),true);
+    assert(switch_ui::compareStep(state)==1);
+    for(unsigned expected:{0u,1u,1u,0u,1u,0u,0u,1u}) {
+        state=switch_ui::nextCpuWindow(state,false);
+        assert(switch_ui::cpuChoice()==3 && fear2_perf_mode()==expected);
+    }
+    switch_ui::nextCpuWindow(state,false);
+    assert(switch_ui::cpuChoice()==1);
+    switch_ui::selectCpu(3); assert(switch_ui::cpuChoice()==3);  // a new TEST
+    switch_ui::nextCpuWindow(state,false);                       // stale state must not override it
+    assert(switch_ui::cpuChoice()==3);
+    switch_ui::selectCpu(1); assert(switch_ui::cpuChoice()==1);
+    tap(HidNpadButton_Up); assert(switch_ui::selected==switch_ui::Dump);
     pump(HidNpadButton_A); pump(HidNpadButton_A,850); pump(0); frame();
     assert(!switch_ui::open && captures==1 && changes.empty() && !mouse);
     tap(HidNpadButton_Plus|HidNpadButton_Minus);
     tap(HidNpadButton_Plus|HidNpadButton_Minus);
     assert(!switch_ui::open && captures==1 && !presses[27]);
+    // AUTO TEST: baseline windows -> frame-interleaved experiments -> done.
+    {
+        const bool nativeBefore=combat::native();
+        switch_ui::startAutoTest();
+        assert(switch_ui::autoStage==1 && switch_ui::cpuChoice()==1 && switch_ui::physicsRate==0);
+        switch_ui::autoTestWindow(true); assert(switch_ui::autoBase==0);    // menus/loading repeat
+        switch_ui::experimentFrame(20,500,false);                          // ignored outside stage 3
+        for (int i=0;i<switch_ui::autoBaseline;++i) switch_ui::autoTestWindow(false);
+        assert(switch_ui::autoStage==3 && switch_ui::expIndex==0);
+        // Experiment 0 = FAST (on) vs BASE (off): pairs (on,off),(off,on),...
+        const bool detailBefore=combat::profile();
+        assert(fear2_perf_mode()==1);
+        switch_ui::experimentFrame(20,500,false); assert(fear2_perf_mode()==0);   // 2nd frame of pair 0
+        switch_ui::experimentFrame(30,500,false); assert(fear2_perf_mode()==0);   // pair 1 starts "off"
+        assert(switch_ui::expAcc.pairs==1 && switch_ui::expAcc.sum_d==-10.0);
+        switch_ui::experimentFrame(30,500,false); assert(fear2_perf_mode()==1);
+        switch_ui::experimentFrame(20,500,false); assert(fear2_perf_mode()==1);   // pair 2 starts "on"
+        assert(switch_ui::expAcc.pairs==2 && switch_ui::expAcc.sum_d==-20.0);
+        switch_ui::experimentFrame(20,50,false); switch_ui::experimentFrame(30,500,false);  // menu frame: skipped
+        assert(switch_ui::expAcc.pairs==2 && switch_ui::expAcc.skipped==1);
+        // Simulate: ON frames 2 ms faster for fast-mode, no difference for the others.
+        int guard=0, seen_cache_off=0;
+        while (switch_ui::autoStage==3 && guard++<20000) {
+            const int e=switch_ui::expIndex.load();
+            const bool on=e==0 ? fear2_perf_mode()==1 : combat::profile();
+            if (e==1 && !on) ++seen_cache_off;
+            if (e!=0) assert(fear2_perf_mode()==1);
+            switch_ui::experimentFrame(e==0 && on ? 28 : 30,600,false);
+        }
+        (void)seen_cache_off;
+        assert(switch_ui::autoStage==0 && switch_ui::autoDone==switch_ui::autoTotal);
+        assert(fear2_experiment_bits==FEAR2_EXP_DEFAULT && switch_ui::cpuChoice()==1);
+        assert(combat::native()==nativeBefore && combat::profile()==detailBefore);   // user settings restored
+        assert(switch_ui::notice==switch_ui::AutoDone && switch_ui::physicsRate==0);
+        switch_ui::notice=switch_ui::None;
+        // Stop mid-run restores FAST and the default switches.
+        switch_ui::startAutoTest();
+        for (int i=0;i<switch_ui::autoBaseline;++i) switch_ui::autoTestWindow(false);
+        switch_ui::experimentFrame(20,500,false); assert(fear2_perf_mode()==0);
+        switch_ui::stopAutoTest();
+        assert(switch_ui::autoStage==0 && switch_ui::cpuChoice()==1 && fear2_experiment_bits==FEAR2_EXP_DEFAULT);
+    }
     puts("PASS: startup, menu stick, repeat, continue, auto gameplay, Minus, settings, FPS and manual dump");
     for (auto [mask,id] : std::map<unsigned,unsigned>{
         {HidNpadButton_B,32},{HidNpadButton_A,1001},{HidNpadButton_X,17},
@@ -361,8 +421,9 @@ int main(int argc, char** argv) {
     const int normal=motion;
     fear2_pad_camera(&cpu,mgr);
     assert(std::abs(shim::controller_look_scale()-std::max(.24,1.-percent*.01))<.001);
-    pump(0); assert(percent ? motion < normal : motion==normal);
-    sticks[1].x=31000; pump(0); assert(motion>=23);
+    // LOOK SPEED 100% = 0.75: sub-unit motion carries between frames, so allow one unit of rounding.
+    pump(0); assert(percent ? motion < normal : std::abs(motion-normal)<=1);
+    sticks[1].x=31000; pump(0); assert(motion>=17);  // LOOK SPEED 100% = 0.75 of the former 100% (23 -> 17)
     assert(turns==unsigned(percent!=0));
     fear2_pad_camera(&cpu,mgr); // hard stick breaks the lock
     assert(shim::controller_look_scale()==1);

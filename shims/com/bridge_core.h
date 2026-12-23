@@ -510,12 +510,46 @@ struct SlotName {
     }
 };
 
+#if defined(__SWITCH2__)
+// Time spent inside generic COM methods (bridge + DXVK API side), summed per
+// perf window when CPU PROFILING is on. Overridden slots (draws, Present,
+// SetVertexShader, ...) are not routed through here; dip-ms covers draws.
+extern "C" uint64_t fear2_probe_start(void);
+extern "C" void fear2_com_finish(uint64_t start);
+#endif
+#if defined(__SWITCH2__)
+extern "C" unsigned fear2_geom_gen;
+// Slots that change (or may change) vertex declaration, stream sources or indices.
+template <size_t N>
+constexpr bool geom_slot(const SlotName<N>& n) {
+    constexpr const char* names[]={"IDirect3DDevice9::SetStreamSource","IDirect3DDevice9::SetIndices",
+        "IDirect3DDevice9::SetVertexDeclaration","IDirect3DDevice9::SetFVF","IDirect3DDevice9::DrawPrimitiveUP",
+        "IDirect3DDevice9::DrawIndexedPrimitiveUP","IDirect3DDevice9::BeginStateBlock","IDirect3DDevice9::EndStateBlock",
+        "IDirect3DDevice9::Reset","IDirect3DDevice9::Present","IDirect3DStateBlock9::Apply","IDirect3DDevice9::ProcessVertices"};
+    for (const char* s : names) {
+        size_t i=0;
+        while (i<N && s[i] && n.s[i]==s[i]) ++i;
+        if (i<N && !s[i] && !n.s[i]) return true;
+    }
+    return false;
+}
+#endif
 template <SlotName Name, recomp_fn F>
 void counted(X86* c) {
+#if defined(__SWITCH2__)
+    if constexpr (geom_slot(Name)) __atomic_fetch_add(&fear2_geom_gen,1u,__ATOMIC_RELAXED);
+#endif
     if (count_calls()) {
         static CallCounter* const k = register_counter(Name.s);
         k->n.fetch_add(1, std::memory_order_relaxed);
     }
+#if defined(__SWITCH2__)
+    if (const uint64_t start = fear2_probe_start()) {
+        F(c);
+        fear2_com_finish(start);
+        return;
+    }
+#endif
     F(c);
 }
 

@@ -25,6 +25,17 @@ int main() {
     X86 probe{};
     recomp_call(&probe,slot);
     assert(probe.eax==1 && !rt::lookup(slot+1));
+    const auto imports=rt::alloc_import_thunks(2049);
+    for (unsigned i : {0u,1u,2047u,2048u}) {
+        rt::register_thunk(imports+i*16,second);
+        recomp_call(&probe,imports+i*16);
+        assert(probe.eax==2 && !rt::lookup(imports+i*16+1));
+    }
+    assert(rt::lookup(slot)==first);
+    rt::override_function(imports,first);
+    rt::register_thunk(imports,second);
+    recomp_call(&probe,imports);
+    assert(probe.eax==1);
     std::thread replace([&]{ rt::register_thunk(slot,second); });
     replace.join();
     recomp_call(&probe,slot);
@@ -32,9 +43,14 @@ int main() {
     rt::override_function(slot,first);
     rt::register_thunk(slot,second);
     assert(rt::lookup(slot)==first);
+    recomp_call(&probe,slot);
+    assert(probe.eax==1);
     for (auto offset : {16u, 32752u, 32768u}) {
         rt::register_thunk(slot+offset,second);
         assert(rt::lookup(slot+offset)==second);
+        probe.eax=0;
+        recomp_call(&probe,slot+offset);
+        assert(probe.eax==2);
     }
     // Collide in both the former shared65536-slot and new4096-slot hashes.
     const uint32_t a = 0x1000;

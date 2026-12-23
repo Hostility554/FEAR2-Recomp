@@ -35,6 +35,15 @@ set(_fear2_link_group fear2_gen ${FEAR2_SATELLITE_TARGETS} recomp_runtime)
 list(JOIN _fear2_link_group "," _fear2_link_group_csv)
 target_link_libraries(fear2 PRIVATE fear2_shims "$<LINK_GROUP:RESCAN,${_fear2_link_group_csv}>" dxvk_d3d9 SDL3::SDL3)
 
+# Fresh build stamp on every configure (the Windows build script reconfigures
+# each run). Only switch_platform.cpp includes it, so one file recompiles.
+string(TIMESTAMP FEAR2_BUILD_STAMP "%Y-%m-%d %H:%M:%S")
+file(WRITE "${CMAKE_BINARY_DIR}/stamp/fear2_build_stamp.h"
+  "#define FEAR2_BUILD_STAMP \"${FEAR2_BUILD_STAMP}\"
+")
+set_source_files_properties(platform/switch/switch_platform.cpp PROPERTIES
+  INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/stamp")
+
 set(FEAR2_VERSION "0.1.0" CACHE STRING "NRO version")
 if(FEAR2_SWITCH_DXVK)
   if(FEAR2_SWITCH2)

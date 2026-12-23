@@ -2,7 +2,7 @@
 
 ## Build and sign
 
-- Use the same static sources as macOS, with per-platform outputs (`iphoneos`, `iphonesimulator`) and CMake presets (`ios`, `ios-sim`). The result is one executable in `dirt2.app`.
+- Use the same static sources as macOS, with per-platform outputs (`iphoneos`, `iphonesimulator`) and CMake presets (`ios`, `ios-sim`). The result is one executable in `fear2.app`.
 - **Entitlements:**
   - `com.apple.developer.kernel.extended-virtual-addressing` for the 4 GB guest space, and `com.apple.developer.kernel.increased-memory-limit`;
   - `com.apple.developer.sustained-execution`;
@@ -22,21 +22,21 @@
 
 ```bash
 xcrun devicectl list devices
-xcrun devicectl device install app --device <UDID> build/ios/dirt2.app
+xcrun devicectl device install app --device <UDID> build/ios/fear2.app
 xcrun devicectl device process launch --device <UDID> <bundle id>
 xcrun devicectl device copy from --device <UDID> --domain-type appDataContainer \
-  --domain-identifier <bundle id> --source "Library/Application Support/<App>/dirt2.log" --destination ./dirt2.log
+  --domain-identifier <bundle id> --source "Library/Application Support/<App>/fear2.log" --destination ./fear2.log
 ```
 
 - Logs live in the container's `Library/Application Support/<App>/`, not in Documents.
-- Pull them yourself after the user reports a crash, and keep the previous run's log (`dirt2.prev.log`) so a relaunch doesn't erase the crash.
+- Pull them yourself after the user reports a crash, and keep the previous run's log (`fear2.prev.log`) so a relaunch doesn't erase the crash.
 - Don't copy game data to the device for the user unless asked; they put it in through the Files app.
 
 ## Game data on device
 
 - The user copies the game folder into the app's Documents (Finder or Files). Accept either the folder itself or its contents.
 - Create a placeholder file (`put your game here.txt`) at first launch, so the app shows up in Files even before the data is there.
-- `SIMCTL_CHILD_DIRT2_GAME_DIR=<mac path>` points the simulator at the Mac's copy.
+- `SIMCTL_CHILD_FEAR2_GAME_DIR=<mac path>` points the simulator at the Mac's copy.
 
 ## Windowing and lifecycle
 
@@ -56,7 +56,7 @@ iCloud Drive was the first attempt and was rejected: on a fresh device it report
 
 - **CloudKit private database:**
   - one record `snapshot` with fields time, device, and a data asset;
-  - the asset is a pack of the whole save folder (`DIRT2SAVE1` header);
+  - the asset is a pack of the whole save folder (`FEAR2SAVE1` header);
   - the local state file (`savegame.cloudkit`) records what was last synced, so the code can tell whether local or cloud moved since.
 - **At launch, before the game reads saves:** fetch, with three outcomes: Found, Missing or Unknown. Unknown means a network or account error, and the game must not upload over the cloud then.
   - Cloud newer than local, and local unchanged since the last sync: pull.

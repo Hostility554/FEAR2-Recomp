@@ -177,6 +177,23 @@ void test_ui() {
     assert(!EffectSnapshot{}.prepare(m,0,p));
 }
 int main() {
+    {
+        PresResult cache;
+        PresJob job{std::make_shared<Preshader>(),false,{0.f,1.f}};
+        assert(!cache.matches(job));
+        cache.remember(job);
+        assert(cache.matches(job));
+        job.inputs[0]=-0.f;
+        assert(!cache.matches(job));
+        job.inputs[0]=0.f;
+        job.pres=std::make_shared<Preshader>();
+        assert(!cache.matches(job));
+        cache.key=job.pres.get(); // simulate allocator address reuse
+        assert(!cache.matches(job));
+        cache.remember(job);
+        job.inputs.push_back(2.f);
+        assert(!cache.matches(job));
+    }
     test_ui(); test_owner();
     if (std::getenv("BENCH_EFFECT_COMMANDS")) bench_commands();
     d3d9::BoundTextures slots;
@@ -251,6 +268,26 @@ int main() {
         assert(dst.size() == ref.size()+4 && dst[0] == 123);
         assert(!std::memcmp(dst.data()+4, ref.data(), ref.size()*4));
         c.reg=1;
+        {
+            RegisterPlan layout;
+            Table tab;
+            auto field=c;
+            field.set=floating ? RS_FLOAT4 : RS_INT4;
+            field.resolved=true; field.parameter_index=1;
+            tab.constants.push_back(field);
+            b.edit_value()=bytes;
+            assert(layout.compile(m,tab,0)==floating);
+            if (floating) {
+                std::vector<float> fast(2048,55);
+                assert(layout.pack(m,fast) && fast.size()==ref.size());
+                assert(!std::memcmp(fast.data(),ref.data(),ref.size()*4));
+                assert(layout.ranges.size()==1 && layout.ranges[0].reg==1);
+                a.edit_value()[0]^=123;
+                assert(layout.pack(m,fast) && std::memcmp(fast.data(),ref.data(),4));
+                a.edit_value().resize(bytes.size()+4);
+                assert(!layout.pack(m,fast) && fast.empty());
+            }
+        }
         std::vector<float> scratch;
         for (size_t room : {size_t(0),size_t(3),size_t(4),ref.size()+4}) {
             std::vector<float> got(4+room,123), expected=got;

@@ -43,8 +43,11 @@
 #if defined(__SWITCH2__)
 #include "overlay_draw.h"
 #include "switch_panel.h"
+#include "recomp/performance_mode.h"
+#include "recomp/combat_probes.h"
+namespace switch_platform { bool sample_cpu_clock(unsigned,unsigned,unsigned,bool=false); }
+extern "C" double fear2_com_take(uint64_t* calls);
 #if defined(FEAR2_SWITCH_DXVK)
-#include "frame_generation.h"
 #endif
 #endif
 #include "decal_depth.h"
@@ -52,11 +55,12 @@
 #include "conformance.h"
 
 #if defined(__SWITCH2__)
-namespace rt { uint64_t current_thread_cpu_ns(); }
+namespace rt { uint64_t current_thread_cpu_ns(); extern std::atomic<uint64_t> save_start_ns, g_first_draw_ns; }
 #endif
 
 namespace shim {
 void report_audio();
+unsigned take_audio_gap_us();
 void* host_window(uint32_t hwnd);
 void set_display_size(int w, int h);  // user32: fullscreen mode -> desktop/window size
 }
@@ -401,18 +405,12 @@ void d3d_create_device(X86* c) {
 
 // IDirect3D9::GetAdapterMonitor returns an HMONITOR.
 // IDirect3DDevice9::Reset(D3DPRESENT_PARAMETERS*)
-#if defined(__SWITCH2__) && defined(FEAR2_SWITCH_DXVK)
-static frame_gen::Generator generator;
-#endif
 void dev_reset(X86* c) {
     const Args a{c};
     auto* self = static_cast<IDirect3DDevice9*>(to_host(a[0]));
     Arg<D3DPRESENT_PARAMETERS*> pp{a[1]};
     D3DPRESENT_PARAMETERS* p = pp.get();
     pp.apply_window(HWND(host_window(0)));
-#if defined(__SWITCH2__) && defined(FEAR2_SWITCH_DXVK)
-    generator.reset(); // default-pool textures must not outlive Reset
-#endif
     const HRESULT hr = self ? self->Reset(p) : D3DERR_INVALIDCALL;
     pp.done();
     rt::log("d3d9: Reset %ux%u -> 0x%08X", p ? p->BackBufferWidth : 0, p ? p->BackBufferHeight : 0, uint32_t(hr));
@@ -543,7 +541,7 @@ std::atomic<uint32_t> g_cur_ps{0};
 std::atomic<uint32_t> g_present_count{0};
 std::atomic<uint32_t> g_draw_log_count{0};
 #if defined(__SWITCH2__)
-std::atomic<uint64_t> g_first_draw_ns{0};
+using rt::g_first_draw_ns;
 #endif
 // Observe API outcomes only. GPU readback can stall native submission.
 std::atomic<uint32_t> draw_ok{0}, draw_failed{0};
@@ -1972,6 +1970,70 @@ void report() {
 // Final back buffer only. Sampling uses ordinary presents and skips both
 // frames of a manual dump, including its synchronous readback time.
 static switch_ui::Meter panel_meter;
+// Engine physics step rates (integer console variables read by the client and
+// server physics steps 0040B665 / 0044CD24; clamped 1..60 Hz, fixed 1/rate
+// steps, at most PhysicsMaxSteps=2 per frame). While PHYSICS RATE is set, keep
+// both at that rate every frame (the game re-sets them on level loads);
+// otherwise restore the game's value once.
+static void apply_physics_rate() {
+    constexpr uint32_t rates[2] = {0x6E34A4u, 0x6E34A8u};
+    static uint32_t game[2] = {0, 0};
+    static bool overriding = false;
+    const int want = switch_ui::effectivePhysicsRate();
+    if (want > 0) {
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t cur = rd32(rates[i]);
+            if (cur != uint32_t(want)) {
+                if (cur >= 1 && cur <= 240) game[i] = cur;
+                wr32(rates[i], uint32_t(want));
+                static unsigned logged = 0;
+                if (logged++ < 8) rt::log("physics: step rate %u -> %d Hz (var %08X)", cur, want, rates[i]);
+            }
+        }
+        overriding = true;
+    } else if (overriding) {
+        for (int i = 0; i < 2; ++i) if (game[i]) wr32(rates[i], game[i]);
+        rt::log("physics: step rate restored to game value %u / %u Hz", game[0], game[1]);
+        overriding = false;
+    } else {
+        const uint32_t cur = rd32(rates[0]);
+        if (cur >= 1 && cur <= 240) game[0] = cur;
+        const uint32_t cur2 = rd32(rates[1]);
+        if (cur2 >= 1 && cur2 <= 240) game[1] = cur2;
+    }
+    switch_ui::physicsGameRate.store(int(game[1] ? game[1] : game[0]), std::memory_order_relaxed);
+    // PHYSICS THREADS: keep PhysicsClientThreads/PhysicsServerThreads at the
+    // chosen count (read by 004633DC when a physics world is created).
+    {
+        constexpr uint32_t threads[2] = {0x6EE97Cu, 0x6EE980u};
+        static bool threading = false;
+        const int n = switch_ui::physicsThreads.load(std::memory_order_relaxed);
+        if (n > 0) {
+            for (uint32_t addr : threads) if (rd32(addr) != uint32_t(n)) wr32(addr, uint32_t(n));
+            if (!threading) rt::log("physics: worker threads %d (multithreaded simulation from the next level/checkpoint load)", n);
+            threading = true;
+        } else if (threading) {
+            for (uint32_t addr : threads) wr32(addr, 0);
+            rt::log("physics: worker threads off (single-threaded from the next level/checkpoint load)");
+            threading = false;
+        }
+    }
+    // Diagnostic: engine physics settings as the game left them (logged on change).
+    // PhysicsClientThreads/ServerThreads feed the physics world creation (004633DC).
+    static uint32_t seen[5] = {~0u, ~0u, ~0u, ~0u, ~0u};
+    const uint32_t now[5] = {rd32(0x6E34A4u), rd32(0x6E34A8u), rd32(0x6E34ACu), rd32(0x6EE97Cu), rd32(0x6EE980u)};
+    if (std::memcmp(now, seen, sizeof now) != 0) {
+        static unsigned reports = 0;
+        if (reports++ < 12)
+            rt::log("physics: settings client-rate=%u server-rate=%u max-steps=%u client-threads=%u server-threads=%u",
+                    now[0], now[1], now[2], now[3], now[4]);
+        std::memcpy(seen, now, sizeof seen);
+    }
+}
+// Automatic issue markers (no button press): slow gameplay windows, gameplay
+// hitches and draw failures. Same "marker:" prefix as MARK ISSUE.
+static std::atomic<unsigned> auto_marks{0};
+#define FEAR2_AUTO_MARK(kind, fmt, ...)     rt::log("marker: AUTO #%u %s " fmt, auto_marks.fetch_add(1)+1, kind, __VA_ARGS__)
 void draw_switch_panel(IDirect3DDevice9* dev, bool capture) {
     using namespace switch_ui;
     const auto& meter=panel_meter;
@@ -1986,7 +2048,8 @@ void draw_switch_panel(IDirect3DDevice9* dev, bool capture) {
     const bool muted=!controllerEnabled;
     const unsigned seconds=tape.seconds.load();
     const bool badge=route!=InputTape::Idle || muted;
-    if (!open && !counter && !message && !badge) return;
+    const bool autoBadge=autoStage.load()>0;
+    if (!open && !counter && !message && !badge && !autoBadge) return;
     IDirect3DSurface9* target=nullptr;
     if (FAILED(dev->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&target)) || !target) return;
     D3DSURFACE_DESC desc{};
@@ -1997,12 +2060,25 @@ void draw_switch_panel(IDirect3DDevice9* dev, bool capture) {
         static UINT width=0,height=0;
         static unsigned last_fps=0,last_output=0;
         static bool last_mode=false, cached=false;
-        const bool mode=generation.load();
+        const bool mode=false;  // frame generation removed 2026-12-24
         static int lastRoute=-1;
         static unsigned lastSeconds=0;
         static bool lastMuted=false;
         const bool simple=!open && !message && counter;
         if (route!=lastRoute || seconds!=lastSeconds || muted!=lastMuted) cached=false;
+        // AUTO TEST progress badge changes once per perf window.
+        static int lastAuto=-1;
+        const int autoKey=autoBadge ? autoDone.load()+1 : 0;
+        if (autoKey!=lastAuto) { lastAuto=autoKey; cached=false; }
+        // The counter's second line (clocks, mode, temperature, battery)
+        // changes about every 2 s; rebuild the mesh when it does.
+        static unsigned lastStats=0;
+        if (counter) {
+            unsigned cpu=0,gpu=0; int temp=-1,battery=-1,docked=-1;
+            readStats(cpu,gpu,temp,battery,docked);
+            const unsigned key=cpu*2654435761u ^ gpu*40503u ^ unsigned(temp)*131u ^ unsigned(battery)*7u ^ unsigned(docked);
+            if (key!=lastStats) { lastStats=key; cached=false; }
+        }
         if (!simple || !cached || width!=desc.Width || height!=desc.Height ||
             last_mode!=mode || last_fps!=meter.fps || last_output!=meter.output) {
             vertices.clear();
@@ -2016,7 +2092,7 @@ void draw_switch_panel(IDirect3DDevice9* dev, bool capture) {
             width=desc.Width; height=desc.Height; last_mode=mode;
             last_fps=meter.fps; last_output=meter.output;
             lastRoute=route; lastSeconds=seconds; lastMuted=muted;
-            cached=simple && !open && mode==generation.load() && route==tape.mode &&
+            cached=simple && !open && route==tape.mode &&
                 muted==!controllerEnabled && seconds==tape.seconds;
         }
         const bool drawn=d3d9::draw_overlay(dev,target,desc,vertices);
@@ -2029,59 +2105,6 @@ void draw_switch_panel(IDirect3DDevice9* dev, bool capture) {
     }
     target->Release();
 }
-#if defined(FEAR2_SWITCH_DXVK)
-// Submit the midpoint via the same 60 Hz FIFO as the game. Do not call the
-// guest Present shim twice or advance its counters, input, captures or audio.
-bool present_midpoint(IDirect3DDevice9* dev, const Args& a, uint64_t now, bool skip) {
-    static bool active=false;
-    const bool enabled=switch_ui::generation.load();
-    if (enabled!=active) {
-        active=enabled;
-        rt::log("frame-gen: %s", enabled ? "2x screen-space beta enabled" : "native");
-    }
-    if (!enabled || !dev) {
-        if (generator.device) generator.reset();
-        return false;
-    }
-    if (skip || switch_ui::open) { generator.ready=false; return false; }
-    if (a[4]) { generator.ready=false; return false; } // dirty-region update
-    IDirect3DSurface9* back=nullptr;
-    HRESULT hr=dev->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&back);
-    bool submitted=false;
-    const char* stage="prepare";
-    if (SUCCEEDED(hr) && back) {
-        // Destination scaling is handled by Present. The input must be a
-        // complete frame so that both history textures cover the same area.
-        if (const auto* src=a.ptr<const RECT>(1)) {
-            D3DSURFACE_DESC d{};
-            if (FAILED(back->GetDesc(&d)) || src->left || src->top ||
-                UINT(src->right)!=d.Width || UINT(src->bottom)!=d.Height) {
-                generator.ready=false;
-                frame_gen::drop(back);
-                return false;
-            }
-        }
-        hr=generator.prepare(dev,back,now);
-        if (hr==D3D_OK) {
-            draw_switch_panel(dev,false);
-            stage="present";
-            hr=dev->Present(a.ptr<const RECT>(1),a.ptr<const RECT>(2),nullptr,a.ptr<const RGNDATA>(4));
-            submitted=hr==D3D_OK;
-            // DXVK rotates the images within its fixed backbuffer surfaces.
-            const HRESULT restored=generator.restore(back);
-            if (FAILED(restored)) { stage="restore"; hr=restored; }
-        }
-    }
-    frame_gen::drop(back);
-    if (FAILED(hr)) {
-        rt::log("frame-gen: %s failed hr=%08X, reverting to native",stage,uint32_t(hr));
-        generator.reset();
-        switch_ui::generation=false;
-        switch_ui::notice=switch_ui::GenerationFailed;
-    }
-    return submitted;
-}
-#endif
 #endif
 
 void dev_present(X86* c) {
@@ -2134,14 +2157,13 @@ void dev_present(X86* c) {
     const auto now_ms=std::chrono::duration_cast<std::chrono::milliseconds>(gen_start.time_since_epoch()).count();
     static bool previous_extra=false;
     panel_meter.sample(now_ms,capture,previous_extra);
+    apply_physics_rate();
     previous_extra=false;
     static uint32_t last_count=0;
     const uint32_t count=draw_ok.load(std::memory_order_relaxed);
     const uint32_t scene_draws=count-last_count;
     last_count=count;
-#if defined(FEAR2_SWITCH_DXVK)
-    previous_extra=present_midpoint(self,a,now_ms,capture || scene_draws<100);
-#endif
+    (void)scene_draws;  // frame generation removed 2026-12-24; perf windows keep the extras=0 fields
     const auto gen_end=PerfClock::now();
     draw_switch_panel(self,capture);
 #endif
@@ -2201,12 +2223,15 @@ void dev_present(X86* c) {
     // buffer out of libnx's limited per-thread stack/TLS space.
     static d3d9::FrameWindow window;
     static uint64_t window_cpu_start = 0;
+    static unsigned pending_gap_us=0, gap_checks=0;
+    static uint64_t settle_until=0, next_read=0;
     static unsigned extras=0;
     static uint64_t generation_ns=0;
-#if defined(FEAR2_SWITCH_DXVK)
-    if (FAILED(hr)) generator.reset();
-#endif
     if (capture || FAILED(hr) || !window.previous) {
+        fear2_probe_window(frame,0,0);
+        pending_gap_us=gap_checks=0;
+        settle_until=0;
+        shim::take_audio_gap_us();
         extras=0; generation_ns=0; previous_extra=false;
         d3d9::render_ticks = {};
         rt::stall_ticks = {};
@@ -2216,10 +2241,74 @@ void dev_present(X86* c) {
         extras+=previous_extra;
         generation_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(gen_end-gen_start).count();
     }
-    if (window.record(std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count(),
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(end - present_start).count(),
-                      draw_ok.load(std::memory_order_relaxed), capture || FAILED(hr),
-                      g_first_draw_ns.exchange(0, std::memory_order_relaxed))) {
+    const uint64_t end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+    const uint64_t present_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - present_start).count();
+    const uint64_t first_ns = g_first_draw_ns.exchange(0, std::memory_order_relaxed);
+    const unsigned draws_now = draw_ok.load(std::memory_order_relaxed);
+    if (!capture && !FAILED(hr) && window.previous && end_ns > window.previous + 100000000ull) {
+        if (end_ns-window.previous>=1000000000ull) {
+            pending_gap_us=unsigned((end_ns-window.previous)/1000);
+            gap_checks=5;
+        }
+        static uint64_t last_report = 0;
+        const auto save = rt::save_start_ns.load(std::memory_order_relaxed);
+        if (end_ns > last_report + 1000000000ull || save >= window.previous) {
+            last_report = end_ns;
+            const bool split = first_ns >= window.previous && first_ns <= end_ns - present_ns;
+            rt::log("hitch: frame=%u total=%.2f pre=%.2f draw=%.2f present=%.2f draws=%u save-start-relative-ms=%.2f",
+                    frame, (end_ns-window.previous)*1e-6, split ? (first_ns-window.previous)*1e-6 : -1.,
+                    split ? (end_ns-present_ns-first_ns)*1e-6 : -1., present_ns*1e-6,
+                    draws_now-window.last_draws, save ? (double(save)-double(window.previous))*1e-6 : -1.);
+            // Gameplay hitch: skip loading/menus (few draws) and checkpoint
+            // saves (save started within 3 s before or during this frame).
+            const unsigned frame_draws = draws_now - window.last_draws;
+            const bool near_save = save && double(save) > double(window.previous) - 3e9;
+            if (frame_draws >= 100 && !near_save)
+                FEAR2_AUTO_MARK("hitch", "frame=%u ms=%.1f draws=%u", frame,
+                                (end_ns-window.previous)*1e-6, frame_draws);
+        }
+    }
+    // The mixer may resume a few presents later, across a reporting
+    // boundary. Preserve the previous CPU rate while waiting for a match.
+    bool checked_clock=false;
+    if (settle_until && end_ns>settle_until) settle_until=0;
+    if (gap_checks) {
+        const unsigned audio=shim::take_audio_gap_us();
+        const unsigned diff=audio>pending_gap_us?audio-pending_gap_us:pending_gap_us-audio;
+        if (audio>=1000000 && diff<150000) {
+            rt::log("suspend: frame=%u app-wide pause render-gap-ms=%.1f audio-gap-ms=%.1f (system event, not a game hang)",
+                    frame,pending_gap_us/1000.0,audio/1000.0);
+            const bool defer=switch_platform::sample_cpu_clock(frame,pending_gap_us,audio,settle_until!=0);
+            if (defer && !settle_until) settle_until=end_ns+6000000000ull;
+            if (!defer) settle_until=0;
+            next_read=end_ns+200000000ull;
+            checked_clock=true;
+            gap_checks=0;
+        } else {
+            --gap_checks;
+        }
+    }
+    if (settle_until && !checked_clock && end_ns>=next_read) {
+        if (!switch_platform::sample_cpu_clock(frame,0,0,true)) settle_until=0;
+        next_read=end_ns+200000000ull;
+        checked_clock=true;
+    }
+    // AUTO TEST frame-interleaved experiments: report the frame that just ended.
+    if (window.previous && end_ns > window.previous)
+        switch_ui::experimentFrame((end_ns-window.previous)*1e-6, draws_now-window.last_draws,
+                                   capture || FAILED(hr) || switch_ui::open.load());
+    if (window.record(end_ns, present_ns, draws_now, capture || FAILED(hr), first_ns)) {
+        static unsigned last_perf_state=~0u;
+        const unsigned state=fear2_perf_state();
+        const unsigned step=switch_ui::compareStep(state);
+        // During AUTO TEST, non-gameplay windows (menus/loading) repeat too.
+        const bool auto_idle=switch_ui::autoStage.load() && double(window.draws)/window.n < 200.0;
+        const bool blocked=switch_ui::open.load() || extras || auto_idle;
+        const unsigned mixed=state!=last_perf_state || step==1 || (step && blocked);
+        const unsigned next=switch_ui::nextCpuWindow(state,blocked);
+        last_perf_state=(state&~63u)==(next&~63u) ? next : state;
+        const unsigned tested=__atomic_exchange_n(&fear2_light_tests,0u,__ATOMIC_RELAXED);
+        const unsigned filtered=__atomic_exchange_n(&fear2_light_filtered,0u,__ATOMIC_RELAXED);
         const double split_scale = window.split_frames ? 1e-6 / window.split_frames : 0;
         const auto stalls = rt::stall_ticks;
         const auto proxy = take_proxy_statistics();
@@ -2233,7 +2322,7 @@ void dev_present(X86* c) {
                 "compact/full=%u/%u window-ms(log/io/wait)=%.2f/%.2f/%.2f failed=%u audio-ms=%.3f cs-wait-ms=%.3f lookup-ms=%.3f "
                 "over25=%u/%u proxy-hit/miss=%llu/%llu thread-cpu-ms=%.2f "
                 "pre-draw-ms=%.2f draw-to-present-ms=%.2f split-frames=%u "
-                "fg-extra=%u fg-ms=%.2f submitted-fps=%.2f",
+                "fg-extra=%u fg-ms=%.2f submitted-fps=%.2f cpu-mode=%u mixed=%u light-filter=%u/%u cpu-test=%u fx-layout=%u/%u",
                 frame, window.n * 1e9 / window.total, window.total / (1e6 * window.n),
                 window.percentile_ms(50), window.percentile_ms(95), window.percentile_ms(99),
                 window.percentile_ms(100), window.missed, window.n,
@@ -2247,7 +2336,37 @@ void dev_present(X86* c) {
                 armTicksToNs(stalls.contended)/(1e6*window.n), armTicksToNs(stalls.dispatch)/(1e6*window.n),
                 window.over_25ms(),window.n,(unsigned long long)proxy[0],(unsigned long long)proxy[1],cpu_ms,
                 window.pre_draw * split_scale, window.draw_to_present * split_scale, window.split_frames,
-                extras,generation_ns/(1e6*window.n),(window.n+extras)*1e9/window.total);
+                extras,generation_ns/(1e6*window.n),(window.n+extras)*1e9/window.total,state&3u,mixed,filtered,tested,step ? step-1 : 0,
+                d3d9::render_ticks.planned,d3d9::render_ticks.generic);
+        fear2_probe_window(frame,window.n,extras!=0);
+        {
+            // Generic COM methods (state, textures, effects, buffers...) per frame.
+            uint64_t com_calls = 0;
+            const double com_ms = fear2_com_take(&com_calls);
+            if (com_calls)
+                rt::log("com: frame=%u calls/frame=%.0f ms/frame=%.2f us/call=%.2f", frame,
+                        double(com_calls) / window.n, com_ms / window.n, 1000.0 * com_ms / double(com_calls));
+        }
+        {
+            // Slow gameplay window (menus/loading excluded by draw count).
+            const double window_fps = window.n * 1e9 / window.total;
+            const double window_draws = double(window.draws) / window.n;
+            if (!mixed && window_draws >= 200.0 && window_fps < 30.0)
+                FEAR2_AUTO_MARK("low-fps", "frame=%u fps=%.1f draws=%.0f p95-ms=%.1f", frame,
+                                window_fps, window_draws, window.percentile_ms(95));
+            static uint32_t last_failed = 0;
+            const uint32_t failed = draw_failed.load();
+            if (failed != last_failed) {
+                FEAR2_AUTO_MARK("draw-failed", "frame=%u new-failures=%u total=%u", frame,
+                                failed - last_failed, failed);
+                last_failed = failed;
+            }
+        }
+        switch_ui::clockTestWindow(blocked);
+        switch_ui::physicsTestWindow(blocked);
+        switch_ui::autoTestWindow(blocked);
+        if (!checked_clock && !gap_checks && !settle_until)
+            switch_platform::sample_cpu_clock(frame,0,shim::take_audio_gap_us());
         extras=0; generation_ns=0;
         static unsigned audio_windows=0;
         if (++audio_windows%3==0) shim::report_audio();
@@ -2361,12 +2480,25 @@ void drop_shadows(uint32_t proxy) {
 }
 
 void copy_shadow_in(const Shadow& sh, void* host_bits, uint32_t host_pitch) {
+    const auto* src=static_cast<const uint8_t*>(rt::host_ptr(sh.guest));
+    if (host_pitch==sh.row_bytes && sh.row_pitch==host_pitch) {
+        std::memcpy(host_bits,src,size_t(host_pitch)*sh.rows);
+        return;
+    }
     for (uint32_t y = 0; y < sh.rows; ++y)
-        std::memcpy(static_cast<uint8_t*>(host_bits) + size_t(y) * host_pitch, rt::host_ptr(sh.guest + y * sh.row_pitch),
+        std::memcpy(static_cast<uint8_t*>(host_bits) + size_t(y) * host_pitch, src+size_t(y)*sh.row_pitch,
                     std::min(sh.row_bytes, host_pitch));
 }
 
 void copy_rows(uint8_t* dst, const uint8_t* src, const Staging& s) {
+    if (s.row_bytes==s.row_pitch) {
+        const size_t span=size_t(s.rows)*s.row_pitch;
+        if (span==s.slice_pitch || s.slices==1)
+            std::memcpy(dst,src,span*s.slices);
+        else for (uint32_t z=0;z<s.slices;++z)
+            std::memcpy(dst+size_t(z)*s.slice_pitch,src+size_t(z)*s.slice_pitch,span);
+        return;
+    }
     for (uint32_t z = 0; z < s.slices; ++z)
         for (uint32_t y = 0; y < s.rows; ++y) {
             const size_t off = size_t(z) * s.slice_pitch + size_t(y) * s.row_pitch;

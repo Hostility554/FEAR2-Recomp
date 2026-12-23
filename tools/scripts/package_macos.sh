@@ -61,7 +61,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>fear2</string>
-<key>CFBundleIdentifier</key><string>${FEAR2_BUNDLE_ID:-io.github.fear2recomp}</string>
+<key>CFBundleIdentifier</key><string>${FEAR2_BUNDLE_ID:-com.daniilvinogradov.fear2recomp}</string>
 <key>CFBundleName</key><string>FEAR 2</string>
 <key>CFBundleDisplayName</key><string>FEAR 2</string>
 <key>CFBundlePackageType</key><string>APPL</string>

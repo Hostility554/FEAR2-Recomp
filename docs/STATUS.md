@@ -27,29 +27,20 @@ x86 PE modules, plus two modules loaded dynamically at startup:
 (`GetIDatabaseMgr`, `GetILTMemory`, `GetIStringEditMgr`-style COM-ish
 interfaces) directly; these are not Windows/middleware imports to shim, they
 are more guest code that needs lifting and linking into the same runtime.
-`Game/GameClient.dll`, `Game/GameServer.dll` and `Game/ClientFX.fxd` are also
-lifted and resolved through the dynamic `LoadLibraryA` path. All seven modules
-are wired into the runtime. See HANDOVER.md for their bases.
+`GameClient.dll` and `GameServer.dll` are also lifted and resolved through the
+dynamic `LoadLibraryA` path. All six modules are now wired into the runtime.
+See HANDOVER.md.
 
-## Milestones (current as of 2026-12-20)
+## Milestones
 
 | # | Milestone | State |
 |---|---|---|
-| 1 | Unwrap DRM, PE loader, analysis report | Done |
-| 2 | Full lift to C (all 7 modules) | Done |
-| 3 | Multi-module runtime (one guest address space, cross-module calls, lazy `LoadLibraryA` modules) | Done, confirmed on hardware |
-| 4 | CRT and engine startup, D3D9 device | Done |
-| 5 | Frontend: menus render, audio, input, Bink video | Done |
-| 6 | Playable level on Switch 2 | Done (2026-12-18): Interval 01 onward, combat, physics, saves and controller all work |
-| 7 | Sustained 30 FPS | In progress: about 30–35 FPS at 2560x1440 internal, with dips in heavy combat and about 180 ms checkpoint hitches |
-| 8 | Visual parity | In progress: lighting too dark/red, motion blur stopgap, depth-bias leak, bullet-hole texture (HANDOVER.md "Open issues") |
-
-Everything below this point is the bring-up history up to the first playable
-build. It is kept for the reasoning and root causes, so some "current status"
-and "next steps" notes in it are superseded. The hardware-test log after that
-point is in [DEVLOG.md](DEVLOG.md).
-
-# Bring-up history
+| 1 | Unwrap DRM, PE loader, analysis report (all 4 modules) | Done |
+| 2 | Full lift to C (all 4 modules) | Done for all 4; differential tests not yet run against this project's instruction mix |
+| 3 | Multi-module runtime (load 4 images into one guest address space, resolve cross-module calls) | Code complete and now linked into a real build (see below) |
+| 4 | Engine reaches D3D startup | GameClient/GameServer load; D3D9 device creation succeeds on hardware. |
+| 5 | Frontend renders (D3D9/DXVK, audio, input, Bink) | In progress: effects parse, XAudio2/X3DAudio startup passes, and D3D9 reaches Present, but the latest log contains no draw calls. DXVK's warning for render state 26 is now handled as D3D9 dithering; it is not the cause of the missing geometry. |
+| 6 | Playable level, Switch 2 | Not started |
 
 ## D3DX effect bring-up (2026-12-17)
 
@@ -96,7 +87,8 @@ logged about 199,000 `_stricmp` calls and 177,000 `memcpy` calls. This is a
 large avoidable logging load during startup. Shim tracing now activates only
 when the value is exactly `1`, and the staged `env.txt` sets it to `0`. The
 rebuilt NRO combines this with the corrected effect header check and retains
-the focused D3DX diagnostics. The staged NRO has SHA-256
+the focused D3DX diagnostics. It is staged to `Move to Switch/FEAR2.nro` and
+`Logs/FEAR2.nro`; both copies match at SHA-256
 `1da3efd983622b026b40e33a80d0411973c2498aed493374a5f26a006e2354f7`.
 
 The trace-disabled hardware run confirms the startup reduction: all eight
@@ -120,7 +112,8 @@ creation reports unsupported. Those COM audio paths still do not produce
 sound; this removed their startup failure so rendering initialization can
 continue.
 
-The updated NRO has SHA-256
+The updated NRO is staged in `Move to Switch/FEAR2.nro` and `Logs/FEAR2.nro`;
+both match SHA-256
 `1a1857092a83fef4859d2d6ad0d42d3e2e8f6ea7c43953cdfa4ea7595a623065`.
 Hardware validation of the COM path and visible output is still pending.
 
@@ -131,7 +124,8 @@ The call uses a 5.1 channel mask, a 300-unit speed of sound, and a 20-byte
 guest handle. Both imported functions, `X3DAudioInitialize` and
 `X3DAudioCalculate`, now have a fallback: initialization stores the channel
 configuration, and calculation fills the requested channel matrix and neutral
-DSP defaults. The new NRO has SHA-256
+DSP defaults. The new NRO is staged in both copy locations with matching
+SHA-256
 `6239d473a5f48027eceb64ecb304354b566b9145a19877215d114f36d456dcfd`.
 The XAudio2 and DirectSound outputs remain silent stubs, so the immediate goal
 for this run is to advance the renderer past the audio initialization path.

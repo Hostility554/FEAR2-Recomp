@@ -79,6 +79,18 @@ void recomp_watch_hit(uint32_t a, uint64_t v, uint32_t size);
  * store a release (ldar/stlr on ARM64), so cross-thread publication patterns
  * written for x86 stay correct. Unaligned accesses (rare) use plain copies
  * with fences, since ldar/stlr require natural alignment. */
+#if defined(RECOMP_PLAIN_LOADS)
+/* 2026-12-23: plain guest loads (stores below keep release ordering). Measured on Switch 2: acquire
+ * loads cost the same as plain ones in isolation, but plain loads let the compiler combine, hoist and
+ * keep values in registers; FAST-only plain loads moved heavy fights from ~35 to ~40 FPS. The game's
+ * cross-thread synchronisation goes through the kernel32 Interlocked/critical-section shims. */
+#define RECOMP_LD(T, a)                                                              \
+    do {                                                                             \
+        T v_;                                                                        \
+        memcpy(&v_, RECOMP_MEM(a), sizeof(T));                                       \
+        return v_;                                                                   \
+    } while (0)
+#else
 #define RECOMP_LD(T, a)                                                              \
     do {                                                                             \
         const uint8_t* p_ = RECOMP_MEM(a);                                           \
@@ -89,6 +101,15 @@ void recomp_watch_hit(uint32_t a, uint64_t v, uint32_t size);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);                                     \
         return v_;                                                                   \
     } while (0)
+#endif
+#if defined(RECOMP_PLAIN_STORES)
+/* 2026-12-23: plain guest stores (no release ordering); see RECOMP_PLAIN_LOADS. */
+#define RECOMP_ST(T, a, v)                                                           \
+    do {                                                                             \
+        const T v_ = (v);                                                            \
+        memcpy(RECOMP_MEM(a), &v_, sizeof(T));                                       \
+    } while (0)
+#else
 #define RECOMP_ST(T, a, v)                                                           \
     do {                                                                             \
         uint8_t* p_ = RECOMP_MEM(a);                                                 \
@@ -100,23 +121,36 @@ void recomp_watch_hit(uint32_t a, uint64_t v, uint32_t size);
         const T v_ = (v);                                                            \
         memcpy(p_, &v_, sizeof(T));                                                  \
     } while (0)
+#endif
+#if defined(RECOMP_PLAIN_LOADS)
+RECOMP_MEM_INLINE uint8_t rd8(uint32_t a) { return *RECOMP_MEM(a); }
+#else
 RECOMP_MEM_INLINE uint8_t rd8(uint32_t a) { return __atomic_load_n(RECOMP_MEM(a), __ATOMIC_ACQUIRE); }
+#endif
 RECOMP_MEM_INLINE uint16_t rd16(uint32_t a) { RECOMP_LD(uint16_t, a); }
 RECOMP_MEM_INLINE uint32_t rd32(uint32_t a) { RECOMP_LD(uint32_t, a); }
 RECOMP_MEM_INLINE uint64_t rd64(uint32_t a) { RECOMP_LD(uint64_t, a); }
+#if defined(RECOMP_PLAIN_STORES)
+RECOMP_MEM_INLINE void wr8(uint32_t a, uint8_t v) { RECOMP_WATCH_STORE(a, v, 1); *RECOMP_MEM(a) = v; }
+#else
 RECOMP_MEM_INLINE void wr8(uint32_t a, uint8_t v) { RECOMP_WATCH_STORE(a, v, 1); __atomic_store_n(RECOMP_MEM(a), v, __ATOMIC_RELEASE); }
+#endif
 RECOMP_MEM_INLINE void wr16(uint32_t a, uint16_t v) { RECOMP_WATCH_STORE(a, v, 2); RECOMP_ST(uint16_t, a, v); }
 RECOMP_MEM_INLINE void wr32(uint32_t a, uint32_t v) { RECOMP_WATCH_STORE(a, v, 4); RECOMP_ST(uint32_t, a, v); }
 RECOMP_MEM_INLINE void wr64(uint32_t a, uint64_t v) { RECOMP_WATCH_STORE(a, v, 8); RECOMP_ST(uint64_t, a, v); }
 RECOMP_MEM_INLINE XMM rd128(uint32_t a) {
     XMM v;
     memcpy(&v, RECOMP_MEM(a), 16);
+#if !defined(RECOMP_PLAIN_LOADS)
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
     return v;
 }
 RECOMP_MEM_INLINE void wr128(uint32_t a, XMM v) {
     RECOMP_WATCH_STORE(a, v.q[0], 16);
+#if !defined(RECOMP_PLAIN_STORES)
     __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
     memcpy(RECOMP_MEM(a), &v, 16);
 }
 #else

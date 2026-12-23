@@ -12,6 +12,11 @@
 #include "recomp/startup_trace.h"
 #include "recomp/sha256.h"
 
+#if defined(__SWITCH2__)
+// The main executable is loaded before guest workers start. Check the
+// original thunk in register-indirect physics calls, never a patched IAT.
+extern "C" { uint32_t fear2_physics_tls_thunk=0; }
+#endif
 namespace rt {
 
 uint32_t guest_argv() {
@@ -132,6 +137,10 @@ bool load_module(const std::string& path, const RecompModule& module, std::strin
         const uint32_t thunk = thunk_base + i * 16;
         wr32(imp.iat, thunk);
         register_thunk(thunk, imp.fn);
+#if defined(__SWITCH2__)
+        if (imp.iat==0x66D19Cu && imp.name && !std::strcmp(imp.name,"TlsGetValue"))
+            fear2_physics_tls_thunk=thunk;
+#endif
     }
     register_module(module);
     startup_trace("image.ready",base,size);

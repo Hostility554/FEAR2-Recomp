@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
     }
     int draws=0;
     auto draw=[&](int x,int y,int w,int h,uint32_t color) {
-        assert(x>=0 && y>=0 && x+w<=484 && y+h<=402 && w>0 && h>0);
+        assert(x>=0 && y>=0 && x+w<=484 && y+h<=454 && w>0 && h>0);
         ++draws;
         const auto alpha=color>>24;
         for (int j=0;j<h;++j) for(int i=0;i<w;++i) {
@@ -41,7 +41,9 @@ int main(int argc, char** argv) {
         tape.mode=mode; tape.seconds=299; paint(draw,meter,None); assert(draws>1); draws=0;
     }
     tape.mode=InputTape::Idle;
-    counter=true; paint(draw,meter,None); assert(draws>0 && draws<150);
+    // FPS number plus the clocks/mode/temperature/battery line. All rects go
+    // into one batched overlay draw, rebuilt only when the text changes.
+    counter=true; paint(draw,meter,None); assert(draws>0 && draws<600);
     switch_ui::open=true;
     selected=Generation; generation=true;
     aim=60;

@@ -5,10 +5,10 @@ description: Static recompilation of Windows x86 PC games (PE32, Direct3D 9, Win
 
 # Game static recompilation (Windows x86 to native Apple, portable)
 
-Distilled from taking Colin McRae DiRT 2 (Steam v1.1, 15 MB `.text`, 160k functions, D3D9,
+Distilled from taking F.E.A.R. 2: Project Origin (Steam v1.1, 15 MB `.text`, 160k functions, D3D9,
 GFWL, Bink, OpenAL) from an `.exe` to races running at 120 Hz on iPhone and iPad, with
 CloudKit save sync and MetalFX. The worked example throughout is that project
-([Dirt-2-Recomp](https://github.com/XITRIX/Dirt-2-Recomp), see its `HANDOVER.md` and `docs/STATUS.md`). This FEAR 2 port reuses the same pipeline; see this repository's `HANDOVER.md` for what differs.
+(`~/Documents/Dev/FEAR2`, see its `HANDOVER.md` and `docs/STATUS.md`).
 
 ## Pipeline
 
@@ -60,4 +60,4 @@ Develop and debug on macOS first; iOS is the delivery target, not the debugging 
 - Keep `HANDOVER.md` (short state, open issues, build, pitfalls) and `docs/STATUS.md` (detailed findings per milestone) current. Commit milestone by milestone, with the root cause and the measurement in the commit message.
 - Keep history linear: rebase or cherry-pick side branches, never merge.
 - Run slow builds and device installs in the background. Long, independent investigations (for example shader precompilation) go to a separate session or subagent.
-- When the user tests on a device, pull its logs yourself (`xcrun devicectl device copy from ...`) rather than asking for them. Keep `dirt2.log` plus `dirt2.prev.log`, so the crash run survives a relaunch.
+- When the user tests on a device, pull its logs yourself (`xcrun devicectl device copy from ...`) rather than asking for them. Keep `fear2.log` plus `fear2.prev.log`, so the crash run survives a relaunch.

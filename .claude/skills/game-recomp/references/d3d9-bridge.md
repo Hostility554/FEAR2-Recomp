@@ -13,7 +13,7 @@ interface, so a native Metal d3d9 could replace DXVK later without touching the 
   - Proxy memory is never freed (the game may still compare the pointer), only forgotten from the maps.
 - **Arguments** are converted by C++ signature, one 32-bit guest stack slot per argument. Pointer-free structs are passed zero-copy. Interface out-parameters are wrapped. `D3DPRESENT_PARAMETERS` and HWNDs are marshalled.
 - **Thunks pop the stack:** `c->esp += 4 * (1 + nargs)` (return address plus stdcall arguments). Get this wrong and a value lands where a pointer was expected.
-- **Fullscreen:** exclusive fullscreen becomes borderless desktop fullscreen (`DIRT2_WINDOWED=1` for a window).
+- **Fullscreen:** exclusive fullscreen becomes borderless desktop fullscreen (`FEAR2_WINDOWED=1` for a window).
 - **Threading:** force `D3DCREATE_MULTITHREADED`. The game uses the device from several threads, and without it the device was lost after about 40 s.
 
 ## Lock/Unlock staging
@@ -42,7 +42,7 @@ interface, so a native Metal d3d9 could replace DXVK later without touching the 
 
 ## Debug switches worth having
 
-`DIRT2_LOG_LOCKS` (locks, updates, texture bindings, shader changes), `DIRT2_DUMP_SHADERS=<dir>`,
-`DIRT2_WATCH_PS_CONST=<name>` (a full state dump for draws using the pixel shader whose CTAB names it),
-`DIRT2_SCREENSHOT_DIR` / `_EVERY` / `_FROM` / `_COUNT` (back-buffer captures as BMP; convert them with `sips -s format png`),
-`DIRT2_LOG_PRESENT`, and an fps line every 300 presents.
+`FEAR2_LOG_LOCKS` (locks, updates, texture bindings, shader changes), `FEAR2_DUMP_SHADERS=<dir>`,
+`FEAR2_WATCH_PS_CONST=<name>` (a full state dump for draws using the pixel shader whose CTAB names it),
+`FEAR2_SCREENSHOT_DIR` / `_EVERY` / `_FROM` / `_COUNT` (back-buffer captures as BMP; convert them with `sips -s format png`),
+`FEAR2_LOG_PRESENT`, and an fps line every 300 presents.

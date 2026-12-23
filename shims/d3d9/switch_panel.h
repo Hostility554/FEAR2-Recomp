@@ -65,16 +65,32 @@ inline void paint(Rect rect, const Meter& meter, int message) {
             }
         }
     };
-    char buf[48];
-    if (counter && generation) {
-        std::snprintf(buf,sizeof(buf),"%u BASE  %u OUT",meter.fps,meter.output);
-        rect(22,14,222,30,0xce07121e);
-        text(31,22,buf,green);
-    } else if (counter) {
+    char buf[64];
+    if (counter) {
         std::snprintf(buf,sizeof(buf),"%u",meter.fps);
         rect(22,14,meter.fps>=100 ? 104 : 86,30,0xce07121e);
         text(29,18,buf,green,3);
         text(meter.fps>=100 ? 90 : 72,25,"FPS",white,1);
+    }
+    if (counter) {
+        // Second line: clocks, power mode, temperature and battery, refreshed
+        // with each perf window (about every 2 s).
+        unsigned cpu=0,gpu=0;
+        int temp=-1,battery=-1,docked=-1;
+        readStats(cpu,gpu,temp,battery,docked);
+        int n=std::snprintf(buf,sizeof(buf),"CPU %u  GPU %u",cpu,gpu);
+        if (docked>=0) n+=std::snprintf(buf+n,sizeof(buf)-n,"  %s",docked ? "DOCKED" : "HANDHELD");
+        if (temp>=0) n+=std::snprintf(buf+n,sizeof(buf)-n,"  %d.%dC",temp/10,temp%10);
+        if (battery>=0) std::snprintf(buf+n,sizeof(buf)-n,"  BAT %d%%",battery);
+        const int width=12+int(std::char_traits<char>::length(buf))*6;
+        rect(22,47,width,15,0xce07121e);
+        text(28,51,buf,muted,1);
+    }
+    if (!open && autoStage.load()) {
+        // Progress badge while AUTO TEST runs (top centre).
+        std::snprintf(buf,sizeof(buf),"AUTO TEST %d/%d",autoDone.load(),autoTotal);
+        rect(254,14,216,30,0xce07121e);
+        text(264,22,buf,0xffffd166);
     }
     if (!open) {
         int mode=tape.mode.load();
@@ -87,17 +103,19 @@ inline void paint(Rect rect, const Meter& meter, int message) {
         const char* msg=message==Saved ? "SETTINGS SAVED" : message==SaveFailed ? "SAVE FAILED - SESSION ONLY" :
                         message==Busy ? "GPU BUSY" : message==Captured ? "GPU DUMP SAVED" :
                         message==CaptureFailed ? "GPU DUMP FAILED" :
-                        message==GenerationFailed ? "FRAME GEN FAILED - NATIVE" : nullptr;
+                                                message==Marked ? "ISSUE MARKED IN LOG" :
+                        message==ClockFailed ? "GPU CLOCK REJECTED" :
+                        message==AutoDone ? "AUTO TEST DONE - SEND LOGS" : nullptr;
         if (msg) {
             rect(22,52,348,34,0xee091623);
-            text(34,62,msg,message==Saved || message==Captured ? green : 0xffffaa70);
+            text(34,62,msg,message==Saved || message==Captured || message==Marked || message==AutoDone ? green : 0xffffaa70);
         }
         return;
     }
     const int focus=selected.load();
-    rect(26,56,458,346,0x74000000);
-    rect(22,52,458,346,0xff416485);
-    rect(23,53,456,344,0xf5091420);
+    rect(26,56,458,398,0x74000000);
+    rect(22,52,458,398,0xff416485);
+    rect(23,53,456,396,0xf5091420);
     rect(23,53,456,37,0xff1169aa);
     rect(23,89,456,2,cyan);
     for (int i=0;i<3;++i) {
@@ -108,46 +126,66 @@ inline void paint(Rect rect, const Meter& meter, int message) {
     std::snprintf(buf,sizeof(buf),"%u FPS  %u.%u MS",meter.fps,meter.tenths/10,meter.tenths%10);
     text(465-int(std::char_traits<char>::length(buf))*12,64,buf,white);
 
-    constexpr const char* labels[]={"AIM ASSIST","SNAP AND TRACK","LOOK SPEED","FPS COUNTER","FRAME GENERATION","CONTROLLER","RECORD INPUT","REPLAY INPUT","GPU DUMP"};
-    for (int row=0;row<RowCount;++row) {
-        int y=95+row*26;
+    constexpr const char* labels[]={"AIM ASSIST","LOOK SPEED","FPS COUNTER","CONTROLLER","MOTION BLUR","AUTO TEST","MARK ISSUE","GPU DUMP"};
+    // Keep the focused row on screen; scroll only when it leaves the window.
+    static int top=0;
+    if (focus<top) top=focus;
+    if (focus>=top+VisibleRows) top=focus-VisibleRows+1;
+    top=std::clamp(top,0,std::max(0,int(RowCount)-VisibleRows));
+    if (RowCount>VisibleRows) {
+        constexpr int track=VisibleRows*24-2;
+        const int thumb=std::max(12,track*VisibleRows/int(RowCount));
+        rect(473,95,4,track,0xff142638);
+        rect(473,95+(track-thumb)*top/(int(RowCount)-VisibleRows),4,thumb,cyan);
+    }
+    for (int row=top;row<RowCount && row<top+VisibleRows;++row) {
+        int y=95+(row-top)*24;
         const bool active=focus==row;
-        rect(31,y,440,24,active ? 0xff164d79 : 0xff142638);
-        if (active) rect(31,y,4,24,cyan);
+        rect(31,y,440,22,active ? 0xff164d79 : 0xff142638);
+        if (active) rect(31,y,4,22,cyan);
         text(46,y+5,labels[row],active ? white : muted);
-        if (row==Aim || row==Look) {
-            int v=row==Aim ? aim.load() : look.load();
-            int filled=row==Aim ? v : (v-50)*100/150;
+        if (row==Assist) {
+            const int level=std::clamp(assistLevel.load(),0,2);
+            text(352,y+5,assistNames[level],active ? white : cyan);
+            if (active) { text(331,y+5,"<",cyan); text(446,y+5,">",cyan); }
+        } else if (row==Look) {
+            // 10-200%, 100% (the former 75%) in the middle of the bar.
+            int v=look.load();
+            int filled=std::clamp(v/2,0,100);
             rect(239,y+10,100,5,0xff071727);
             if (filled) rect(239,y+10,filled,5,cyan);
             rect(237+filled,y+6,5,13,white);
             std::snprintf(buf,sizeof(buf),"%d%%",v);
             text(431-int(std::char_traits<char>::length(buf))*12,y+5,buf,white);
             if (active) { text(355,y+5,"<",cyan); text(446,y+5,">",cyan); }
-        } else if (row==Generation) {
-            text(352,y+5,generation ? "2X BETA" : "OFF",generation ? cyan : muted);
-            if (active) { text(331,y+5,"<",cyan); text(446,y+5,">",cyan); }
-        } else if (row==RecordRoute || row==ReplayRoute) {
-            text(352,y+5,row==RecordRoute ? "RECORD >" : "PLAY >",active ? white : cyan);
+        } else if (row==AutoTest) {
+            if (autoStage.load()) std::snprintf(buf,sizeof(buf),"STOP %d/%d",autoDone.load(),autoTotal);
+            else std::snprintf(buf,sizeof(buf),"START >");
+            text(352,y+5,buf,active ? white : cyan);
+        } else if (row==Mark) {
+            std::snprintf(buf,sizeof(buf),"MARK %u >",marks.load()+1);
+            text(352,y+5,buf,active ? white : cyan);
         } else if (row==Dump) {
             text(352,y+5,"CAPTURE >",active ? white : cyan);
         } else {
-            const bool on=row==Controller ? controllerEnabled.load() : row==Counter ? counter.load() : tracking.load();
+            const bool on=row==MotionBlur ? visual::motion_blur.load() : row==Controller ? controllerEnabled.load() : row==Counter ? counter.load() : tracking.load();
             text(370,y+5,on ? "ON" : "OFF",on ? cyan : muted);
             rect(420,y+3,36,18,on ? 0xff058bb1 : 0xff526577);
             rect(on ? 440 : 422,y+5,14,14,white);
         }
     }
-    const char* hints[]={"0% OFF / 100% STRONGEST","ZL SNAP AND TARGET FOLLOW","RIGHT STICK SENSITIVITY",
-                         "BASE IS GAME FPS / OUT IS SUBMITTED","SMOOTHER MOTION / MAY ADD AIM LAG","LIVE PAD / OVERLAY ALWAYS ACTIVE",
-                         "REPLACES ROUTE / + AND - TO STOP","- MANUAL OR RESUME / + AND - STOP","ONE FRAME - ALLOW ABOUT 20 SEC"};
+    const char* hints[]={assistLevel.load()==AssistLow ? "LOW: LIGHT BULLET ASSIST ONLY" :
+                         assistLevel.load()==AssistHigh ? "HIGH: STRONG SNAP, TRACK AND ASSIST" : "STANDARD: CONSOLE-STYLE ASSIST",
+                         "RIGHT STICK - 100% IS THE DEFAULT",
+                         "BASE IS GAME FPS / OUT IS SUBMITTED","LIVE PAD / OVERLAY ALWAYS ACTIVE","OFF IS STOPGAP / ON SHOWS RAW BLUR","A STARTS - PLAY UNTIL IT SAYS DONE","A ADDS A NUMBERED LOG MARKER","ONE FRAME - ALLOW ABOUT 20 SEC"};
+    static_assert(std::size(labels)==RowCount && std::size(hints)==RowCount);
     const char* status[]={"","INPUT SAVED","SAVE FAILED","NO VALID ROUTE","REPLAY DONE","STOPPED"};
     const int result=tape.result.load();
-    text(37,340,hints[focus],cyan);
-    if (result) text(37,373,status[result],cyan);
-    else text(37,373,"<> ADJUST",muted);
-    rect(32,362,438,1,0xff39516b);
-    text(192,373,focus==Dump ? "A CAPTURE" : focus==RecordRoute || focus==ReplayRoute ? "A START" : "A CHANGE",white);
-    text(360,373,"B CLOSE",white);
+    text(37,392,hints[focus],cyan);
+    if (result) text(37,425,status[result],cyan);
+    else text(37,425,"<> ADJUST",muted);
+    rect(32,414,438,1,0xff39516b);
+    text(192,425,focus==AutoTest ? (autoStage.load() ? "A STOP" : "A START") : focus==Mark ? "A MARK" : focus==Dump ? "A CAPTURE" : "A CHANGE",white);
+    text(360,425,"B CLOSE",white);
 }
 } // namespace switch_ui

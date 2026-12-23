@@ -305,6 +305,12 @@ bool mem_init() {
 }
 
 // A reserved region may have only a subset of its chunks committed.
+#if defined(__SWITCH__) && defined(__SWITCH2__)
+const std::atomic<uint8_t>* checkpoint_pages() {
+    static_assert(kChunk==65536 && kSpace==(1ull<<32));
+    return g_mapped;
+}
+#endif
 bool guest_span_backed(uint32_t addr, uint32_t size) {
     const uint64_t end = uint64_t(addr) + size;
     if (addr < 0x10000 || !size || end > kSpace) return false;

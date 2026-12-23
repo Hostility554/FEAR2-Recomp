@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -29,10 +30,120 @@
 using namespace shim;
 
 #if defined(__SWITCH2__)
+namespace rt { std::atomic<uint64_t> save_start_ns{0}; }
+#include "snapshot_fast.h"
+#include "recomp/combat_mode.h"
+#include "recomp/combat_probes.h"
+extern snapshot::Counts snapshot_counts;
+extern std::atomic<X86*> checkpoint_writer;
+
+namespace {
+uint64_t phaseTicks[phase_count],componentTicks[5];
+#define PHASE_NAME(a) #a,
+constexpr const char* phaseNames[]={SAVE_PHASES(PHASE_NAME)};
+bool timeSnapshot=false;
+struct SaveCallback { uint64_t ticks; unsigned calls, firstTarget; };
+SaveCallback callbacks[2],handlers[128];
+bool nativeMessages=false;
+void countHandler(uint32_t target,uint64_t ticks) {
+    // Bounded, allocation-free. Called by the checkpoint writer only.
+    for(unsigned i=0;i<128;i++) {
+        auto& h=handlers[((target>>4)+i)&127];
+        if (h.calls && h.firstTarget!=target) continue;
+        h.firstTarget=target; h.ticks+=ticks; ++h.calls; break;
+    }
+}
+}
+extern "C" void fear2_save_callback(X86* c,unsigned caller,unsigned target) {
+    if (checkpoint_writer.load(std::memory_order_acquire)!=c) {
+        recomp_call(c,target); return;
+    }
+    const auto t=timeSnapshot ? armGetSystemTick() : 0;
+    uint32_t handler=0;
+    if (nativeMessages) handler=snapshot::forward_message(c,target,recomp_call);
+    else recomp_call(c,target);
+    if (!timeSnapshot) return;
+    const auto elapsed=armGetSystemTick()-t;
+    auto& stat=callbacks[caller==0x41ADDDu ? 0 : 1];
+    if (!stat.calls++) stat.firstTarget=target;
+    stat.ticks+=elapsed;
+    if (handler && caller==0x41AE29u) countHandler(handler,elapsed);
+}
+extern "C" void fear2_save_component(X86* c,unsigned id,void (*fn)(X86*)) {
+    if (checkpoint_writer.load(std::memory_order_acquire)!=c || !timeSnapshot) {
+        fn(c); return;
+    }
+    const auto start=armGetSystemTick();
+    fn(c);
+    componentTicks[id]+=armGetSystemTick()-start;
+}
+extern "C" void fear2_save_phase(X86* c,unsigned id,void (*fn)(X86*)) {
+    if (checkpoint_writer.load(std::memory_order_acquire)!=c || !timeSnapshot) {
+        fn(c);
+        return;
+    }
+    const auto t=armGetSystemTick();
+    fn(c);
+    phaseTicks[id]+=armGetSystemTick()-t;
+}
 // Time the server calls without writing to SD between them.
 extern "C" void fear2_checkpoint_call(X86* c, uint32_t target, uint32_t caller) {
+    if (caller==0x106EB820u) {
+        snapshot_counts={};
+
+        const auto settings=combat::mode();
+        timeSnapshot=(settings&2)!=0;
+        callbacks[0]=callbacks[1]={};
+        nativeMessages=!std::getenv("FEAR2_ORIGINAL_SNAPSHOT") && !shim::trace_enabled();
+        if (timeSnapshot) std::fill_n(handlers,128,SaveCallback{});
+        std::fill_n(phaseTicks,phase_count,0);
+        std::fill_n(componentTicks,5,0);
+        checkpoint_writer.store(c,std::memory_order_release);
+        const auto start=armGetSystemTick();
+        recomp_call(c,target);
+        const auto elapsed=armGetSystemTick()-start;
+        checkpoint_writer.store(nullptr,std::memory_order_relaxed);
+        rt::log("save-snapshot: target=%08X ms=%.2f fast-words=%u fields=%u writes=%u bulk-bytes=%u vectors=%u server-direct=%u strings=%u references=%u",target,
+                armTicksToNs(elapsed)/1e6,snapshot_counts.words,
+                snapshot_counts.fields,snapshot_counts.writes,snapshot_counts.read_bytes,snapshot_counts.vectors,snapshot_counts.direct,
+                snapshot_counts.strings,snapshot_counts.references);
+        if (timeSnapshot) {
+            rt::log("save-callbacks: inside=0041AD8C caller-firstTarget-ms-calls 41ADDD=%08X/%.3f/%u 41AE29=%08X/%.3f/%u",
+                    callbacks[0].firstTarget,armTicksToNs(callbacks[0].ticks)/1e6,callbacks[0].calls,
+                    callbacks[1].firstTarget,armTicksToNs(callbacks[1].ticks)/1e6,callbacks[1].calls);
+            if (nativeMessages) {
+                std::partial_sort(handlers,handlers+5,handlers+128,
+                    [](const auto& a,const auto& b){return a.ticks>b.ticks;});
+                char top[256]={};
+                size_t n=0;
+                for (unsigned i=0;i<5 && handlers[i].calls;++i) {
+                    const auto& h=handlers[i];
+                    n+=std::snprintf(top+n,sizeof(top)-n," %08X=%.3f/%u",h.firstTarget,
+                                     armTicksToNs(h.ticks)/1e6,h.calls);
+                }
+                rt::log("save-handlers: caller=41AE29 inclusive-ms/calls%s",top);
+            }
+            rt::log("save-components: inside=10661B20 ms 10637510=%.3f 10792EB0=%.3f 106868C0=%.3f 106E0AD0=%.3f 10723450=%.3f",
+                    armTicksToNs(componentTicks[0])/1e6,armTicksToNs(componentTicks[1])/1e6,
+                    armTicksToNs(componentTicks[2])/1e6,armTicksToNs(componentTicks[3])/1e6,
+                    armTicksToNs(componentTicks[4])/1e6);
+            char detail[384]={};
+            size_t used=0;
+            uint64_t sum=0;
+            for (unsigned i=0;i<phase_count;++i) {
+                sum+=phaseTicks[i];
+                used+=std::snprintf(detail+used,sizeof(detail)-used," %s=%.3f",phaseNames[i],armTicksToNs(phaseTicks[i])/1e6);
+            }
+            rt::log("save-phases: native-physics=%u mixed=%u other-ms=%.3f%s",settings&1,
+                    unsigned(settings!=combat::mode()),armTicksToNs(elapsed>sum ? elapsed-sum : 0)/1e6,detail);
+        }
+        return;
+    }
     struct Stage { uint64_t ticks; uint32_t target; };
     static thread_local Stage prepare{};
+    if (caller==0x106EACFDu)
+        rt::save_start_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(),std::memory_order_relaxed);
     const auto begin=armGetSystemTick();
     recomp_call(c,target);
     const auto elapsed=armGetSystemTick()-begin;
@@ -223,7 +334,7 @@ uint32_t shim::open_file_ex(const std::string& win, uint32_t access, uint32_t di
             f->opened = armGetSystemTick();
             // Keep a typical 320-384 KiB save together. Profiles remain small.
             // Seeks, explicit flushes and close still synchronously drain it.
-            if (!f->profile) f->save->capacity = CheckpointWrites::save_capacity;
+            f->save->capacity = f->profile ? 8192 : CheckpointWrites::save_capacity;
             f->save->enabled = buffered && (disposition == CREATE_ALWAYS || disposition == CREATE_NEW ||
                                             disposition == TRUNCATE_EXISTING);
         } else if (buffered && (access & GENERIC_READ) && existed && S_ISREG(st.st_mode)) {

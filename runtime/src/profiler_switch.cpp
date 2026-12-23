@@ -24,6 +24,7 @@ int main(int, char**);
 namespace rt {
 std::atomic<bool> profile_indirect_enabled{false};
 std::atomic<bool> profile_frame_pulse{false};
+std::atomic<uint64_t> g_first_draw_ns{0};
 thread_local std::atomic<uint64_t> profile_indirect_context{0};
 namespace {
 struct Tracked { Handle handle = 0; uint32_t guest_id = 0, entry = 0; u64 ticks = 0, affinity = 0, stack_lo = 0, stack_hi = 0; s32 preferred = 0; Result affinity_rc = 0; bool have = false; std::atomic<uint64_t>* context = nullptr; };
@@ -83,46 +84,57 @@ u32 tick_info() { return hosversionAtLeast(13, 0, 0) ? InfoType_ThreadTickCount 
 // indirect targets for about 16 ms per second, without pausing any worker.
 // These are inclusive wall samples, not instruction or CPU cycle counts.
 void sample_gameplay(uint32_t main_tid) {
-    if (!main_tid || std::getenv("FEAR2_NO_FRAME_SAMPLES") ||
+    // Explicit opt-in now that the update and draw passes have direct timers.
+    if (!main_tid || !std::getenv("FEAR2_FRAME_SAMPLES") || std::getenv("FEAR2_NO_FRAME_SAMPLES") ||
         std::getenv("FEAR2_TRACE_LOAD") || std::getenv("FEAR2_TRACE_FIRE")) return;
     constexpr unsigned bursts = 15, samples = 16;
     uint32_t jitter = uint32_t(armGetSystemTick());
     // Allow the opening movies and first load to finish.
     svcSleepThread(70000000000ll);
     profile_frame_pulse.store(true, std::memory_order_release);
-    for (unsigned window = 0; window < 60; ++window) {
-        std::map<uint64_t, unsigned> counts;
-        unsigned used = 0;
+    for (unsigned window = 0; window < 240; ++window) {
+        std::map<uint64_t, unsigned> counts, before;
+        unsigned used = 0, pre = 0;
         for (unsigned i = 0; i < bursts; ++i) {
             jitter = jitter * 1664525u + 1013904223u;
             svcSleepThread(860000000ll + jitter % 240000001u);
             std::array<uint64_t, samples> batch{};
+            std::array<bool, samples> early{};
             profile_indirect_enabled.store(true, std::memory_order_release);
-            for (auto& key : batch) {
+            for (unsigned j=0; j<samples; ++j) {
                 svcSleepThread(1000000ll);
                 std::lock_guard guard(mutex);
                 for (const auto& t : tracked) {
                     if (t.handle && t.guest_id == main_tid && t.context) {
-                        key = t.context->load(std::memory_order_relaxed);
+                        batch[j] = t.context->load(std::memory_order_relaxed);
+                        early[j] = !g_first_draw_ns.load(std::memory_order_relaxed);
                         break;
                     }
                 }
             }
             profile_indirect_enabled.store(false, std::memory_order_release);
-            for (auto key : batch) if (key) { ++counts[key]; ++used; }
+            for (unsigned j=0; j<samples; ++j) if (batch[j]) {
+                ++counts[batch[j]]; ++used;
+                if (early[j]) { ++before[batch[j]]; ++pre; }
+            }
         }
         if (!used) break;
-        std::vector<std::pair<unsigned,uint64_t>> top;
-        for (auto [key,n] : counts) top.emplace_back(n,key);
-        std::sort(top.rbegin(),top.rend());
-        std::string line;
-        for (size_t i=0; i < top.size() && i < 8; ++i) {
-            const auto [n,key] = top[i];
-            char item[40];
-            std::snprintf(item, sizeof(item), " %08X@%08X=%u", uint32_t(key >> 32), uint32_t(key), n);
-            line += item;
-        }
-        log("frame-sample: t%u observed=%u/%u target@caller%s", main_tid, used, samples*bursts, line.c_str());
+        const auto summarize = [](const auto& histogram, size_t limit) {
+            std::vector<std::pair<unsigned,uint64_t>> top;
+            for (auto [key,n] : histogram) top.emplace_back(n,key);
+            std::sort(top.rbegin(),top.rend());
+            std::string line;
+            for (size_t i=0; i < top.size() && i < limit; ++i) {
+                const auto [n,key] = top[i];
+                char item[40];
+                std::snprintf(item, sizeof(item), " %08X@%08X=%u", uint32_t(key >> 32), uint32_t(key), n);
+                line += item;
+            }
+            return line;
+        };
+        const auto line=summarize(counts,8);
+        const auto early_line=summarize(before,5);
+        log("frame-sample: t%u observed=%u/%u target@caller%s pre-draw=%u%s", main_tid, used, samples*bursts, line.c_str(), pre, early_line.c_str());
     }
     profile_frame_pulse.store(false, std::memory_order_release);
 }

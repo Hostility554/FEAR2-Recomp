@@ -14,7 +14,7 @@ if [ $# -gt 0 ]; then
  # Android scoped storage may deny files created by shell in Android/data.
  "$ADB" shell mkdir -p /data/local/tmp/fear2-install-assets
  "$ADB" push --sync -a -z zstd "$1/." /data/local/tmp/fear2-install-assets
- "$ADB" shell "set -o pipefail; toybox tar -cf - -C /data/local/tmp/fear2-install-assets . | run-as io.github.fear2recomp sh -c \"mkdir -p 'files/FEAR 2' && toybox tar -xof - -C 'files/FEAR 2'\""
+ "$ADB" shell "set -o pipefail; toybox tar -cf - -C /data/local/tmp/fear2-install-assets . | run-as com.daniilvinogradov.fear2 sh -c \"mkdir -p 'files/FEAR 2' && toybox tar -xof - -C 'files/FEAR 2'\""
  "$ADB" shell rm -rf /data/local/tmp/fear2-install-assets
 fi
-"$ADB" shell am start -n io.github.fear2recomp/.FEAR2Activity
+"$ADB" shell am start -n com.daniilvinogradov.fear2/.FEAR2Activity

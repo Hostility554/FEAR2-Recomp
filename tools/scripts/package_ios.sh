@@ -8,15 +8,15 @@
 #   package_ios.sh device   signs build/ios/FEAR2.app for the device with the development
 #                           certificate and a provisioning profile that carries the memory
 #                           entitlements, and writes build/package/iphoneos/FEAR2-iOS.ipa
-# Env: FEAR2_TEAM (your Apple team id, required for device builds), FEAR2_BUNDLE_ID (default io.github.fear2recomp).
+# Env: FEAR2_TEAM (default D59DHVRS87), FEAR2_BUNDLE_ID (default com.daniilvinogradov.fear2recomp).
 # If no matching profile is installed, Xcode creates one through a stub project
 # (automatic signing, -allowProvisioningUpdates); the device must be registered to the team.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
 MODE=${1:-device}
-TEAM=${FEAR2_TEAM:-}
-BUNDLE_ID=${FEAR2_BUNDLE_ID:-io.github.fear2recomp}
+TEAM=${FEAR2_TEAM:-D59DHVRS87}
+BUNDLE_ID=${FEAR2_BUNDLE_ID:-com.daniilvinogradov.fear2recomp}
 ENTS=$ROOT/platform/apple/fear2.entitlements
 PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 

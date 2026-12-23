@@ -1,178 +1,170 @@
 # Handover
 
-Static recompilation of F.E.A.R. 2: Project Origin (Steam, PC v1.1) to native
-ARM64 for Nintendo Switch 2 homebrew. It follows the
-[Dirt-2-Recomp](https://github.com/XITRIX/Dirt-2-Recomp) pattern: a static
-x86→C lift, Win32/D3D9 shims, and DXVK on OunceVK/NVK. `.claude/skills/game-recomp`
-describes the general method. This file covers what is specific to FEAR 2.
-
-**State:** playable on hardware. Levels load and render lit. Combat, physics,
-audio, saves and controller input work. Typical frame rate is about 30–35 FPS
-at 2560x1440 internal resolution (1280x720 output); the slowest moments are
-checkpoint saves and heavy combat. Open problems are listed under
-[Open issues](#open-issues).
+Static recompilation of F.E.A.R. 2: Project Origin (Steam, PC) to native
+ARM64 for Nintendo Switch 2 homebrew, following the Dirt-2-Recomp pattern
+(static x86->C lift, Win32/D3D9 shims, DXVK on OunceVK/NVK). See
+`.claude/skills/game-recomp` for the general methodology this is based on,
+and `docs/STATUS.md` for current milestone state.
 
 ## Critical: the shipped exe is DRM-wrapped
 
-The Steam `FEAR2.exe` carries SteamStub (a `.bind` section plus an encrypted
-`.text`). **Never lift the shipped file.** Unwrap it once with
-[Steamless](https://github.com/atom0s/Steamless) and lift the resulting
-`FEAR2.exe.unpacked.exe`. This is a manual step for each copy of the game and
-is not part of any build script. If `recomp analyze` reports low coverage and
-an instruction mix full of `in`/`out`/`arpl`/`pushad` at near-uniform
-frequency, you are lifting the wrapped file.
-
-SHA-256 values: shipped `168bd317…509c0e`, unwrapped `bf3f9efe…cebf86c` (full
-hashes are in `docs/STATUS.md`).
+`FEAR2.exe` as installed carries Valve's SteamStub DRM wrapper (a `.bind`
+section + encrypted `.text`). **Never point the lifter at the shipped file.**
+Unwrap it once with Steamless (github.com/atom0s/Steamless) and use the
+resulting `FEAR2.exe.unpacked.exe`. This is a manual, per-copy step the user
+runs themselves (third-party binary execution against the user's own game
+file is not something this assistant automates) — it is not part of any
+build script here. If you are picking this project back up and `recomp
+analyze` reports low coverage with a nonsensical instruction mix (lots of
+`in`/`out`/`arpl`/`pushad`-style opcodes at near-uniform frequency), that is
+this exact problem recurring, not a lifter regression.
 
 ## What's different from Dirt-2-Recomp
 
-- **Seven guest modules, not one.** All live in one 4 GiB guest address space
-  at fixed, non-overlapping bases:
+This project was forked from Dirt-2-Recomp (copied: `tools/recomp`,
+`runtime/`, generic `shims/` and `platform/sdl`+`switch`+`switch2`,
+`CMakeLists.txt`/presets). Dropped: Apple/Android/iOS platform code and
+docs (out of scope — Switch 2 is the only target), the GFWL (`xlive`) shim,
+the `menu_patch`/`envmap_list` DiRT2-specific hooks.
 
-  | Module | Base | How it loads |
-  |---|---|---|
-  | `FEAR2.exe` | 0x00400000 | main image |
-  | `GameDatabase.dll` | 0x10000000 | static import (stock file) |
-  | `LTMemory.dll` | 0x10100000 | static import (`ltmemory.rebased.dll`) |
-  | `StringEditRuntime.dll` | 0x10200000 | static import (`stringeditruntime.rebased.dll`) |
-  | `Game/GameClient.dll` | 0x10300000 | `LoadLibraryA` (`Game/gameclient.rebased.dll`) |
-  | `Game/GameServer.dll` | 0x10600000 | `LoadLibraryA` (`Game/gameserver.rebased.dll`) |
-  | `Game/ClientFX.fxd` | 0x10A00000 | `LoadLibraryA` (`Game/clientfx.rebased.dll`) |
+- **Four native modules, not one.** `FEAR2.exe` plus `GameDatabase.dll`,
+  `LTMemory.dll`, `StringEditRuntime.dll` (Lithtech engine satellites,
+  each a tiny factory-function module). All four lift cleanly (see
+  STATUS.md) but the runtime has no concept yet of more than one guest
+  image — this is new work.
+- **Steamworks, not GFWL**: `steam_api.dll`, 4 imports. Likely just needs
+  offline stubs like the DiRT 2 `xlive.cpp` shim, probably simpler (no
+  xlive-style session/matchmaking surface).
+- **`X3DAudio1_5.dll`, not OpenAL/Rapture3D directly.** Audio backend not
+  yet identified — need to find whether it rides on DirectSound8 (likely via
+  `CoCreateInstance` through `ole32.dll` rather than a static `dsound.dll`
+  import) or something else.
+- **`WSOCK32.dll` (Winsock 1.1), not `ws2_32.dll`.** The inherited
+  `shims/ws2_32/ws2_32.cpp` targets the newer API; needs adapting.
+- **No DirectInput/XInput imports at all.** Input is presumably raw Win32
+  messages / `GetAsyncKeyState`; the inherited `shims/input/dinput8.cpp` and
+  `xinput.cpp` may end up unused.
+- Entries/hooks config (`tools/recomp/config/{entries,hooks}.txt`) was reset
+  to empty — DiRT 2's hex addresses are meaningless for this binary. Expect
+  to repopulate `entries.txt` from `recomp_discovered.txt` misses once the
+  game actually boots under the runtime, same as DiRT 2 did.
 
-  The satellite DLLs share a preferred base on disk, so
-  `tools/scripts/pe_rebase.py` relocates them offline before lifting. Each is
-  lifted with `--module <name>` into `generated-modules/<name>/`.
-  `runtime/src/modules.cpp` registers the modules, links cross-module
-  imports and resolves the LithTech factory exports. Its
-  `reserve_lazy_module_ranges()` reserves the ranges for the three
-  dynamically loaded modules early, so the guest heap can't grow into them.
-- **Steamworks** (`steam_api.dll`) is stubbed offline. There is no GFWL.
-- **Audio:** XAudio2 2.3 and X3DAudio are implemented over one SDL output
-  stream (`shims/audio/xaudio2.cpp`). DirectSound is stubbed.
-- **Winsock 1.1** (`WSOCK32.dll`, including ordinal imports) is used instead of `ws2_32`.
-- **Input:** the game reads raw Win32 keyboard/mouse messages; there is no
-  DirectInput/XInput. `shims/input/engine_gamepad.cpp` attaches a native pad
-  device to the engine's CLTInput and merges pad samples into the PC bindings.
-  It also overrides prompt names (`GetControlName`) to show Switch buttons and
-  adds optional aim assist.
-- **D3DX9** is a real implementation in `shims/d3dx9/d3dx9.cpp`: the effect
-  parser, pass state, shared effect-pool parameters, annotations, a preshader
-  evaluator (PRES/CLIT/FXLC) and DXT surface/volume loading.
-- **MSVC 8 runtime** (`msvcr80`/`msvcp80`) shims must match VC8 ABI layouts
-  exactly. `std::string` is 28 bytes (allocator +0, buffer +4, size +0x14,
-  capacity +0x18). A 24-byte layout made every player shot fire from (0,0,0).
+## Build environment (this machine)
 
-## Building
+Windows, with `C:\devkitPro` already holding `devkitA64` and `libounce`
+(the Switch 2 "ounce-sdk") from the prior DiRT 2 build. **devkitPro's own
+bundled MSYS2 (`C:\devkitPro\msys2`) only has the `msys`/`dkp-libs`/`dkp-windows`
+repos configured** — there is no `mingw-w64-ucrt-x86_64-*` anything there, so
+`pacman -S mingw-w64-ucrt-x86_64-gcc` (etc.) fails with "target not found".
+The actual Switch 2 game/library build needs a **separate, full** MSYS2
+install (what `docs/SWITCH2.md` calls `%USERPROFILE%/.dirt2-tools/msys64`),
+not devkitPro's — that still needs setting up here. `pacman -S msys/gcc`
+(devkitPro's own repo) does work and installs the native MSYS POSIX-layer
+compiler, which is NOT the ARM64 cross-compiler but is enough to
+`-fsyntax-only` check `runtime/*.cpp` in isolation (see docs/STATUS.md).
 
-See the [README](README.md) for the full sequence. In short:
+The host-only `recomp` tool builds fine with MSVC (VS 2022 Build
+Tools, already installed) + the bundled VS Ninja/CMake:
 
-```powershell
-./tools/scripts/switch2_windows.ps1 -Target libraries   # once: SDL3, OpenAL, FFmpeg, DXVK
-./tools/scripts/switch2_windows.ps1 -Target host        # host recompiler
-# lift FEAR2.exe + the six DLLs (README step 4)
-./tools/scripts/switch2_windows.ps1 -Target game
+```
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S . -B build/host -G Ninja -DFEAR2_TOOLS_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/host --target recomp
 ```
 
-Pass `-MsysRoot` and `-DevkitProDirectory` if MSYS2 isn't at
-`%USERPROFILE%\.fear2-tools\msys64` or devkitPro isn't beside the repository.
-The output is `build/package/switch2/FEAR2.nro`.
+(`tools/recomp/CMakeLists.txt` was patched to guard `-Wall -Wextra` behind
+`if(NOT MSVC)` — the original Dirt-2-Recomp flags are Clang/GCC-only and
+fail under `cl.exe` with D8021.)
 
-To change DXVK, add a patch to `third_party/patches/dxvk-switch/`, never to
-the submodule. `build/src/dxvk-switch2` is the patched export the build uses.
+Lift commands actually used (current, post multi-module support — see
+docs/STATUS.md's "Multi-module runtime" section for why `--module` and the
+two rebased DLLs exist):
 
-## Hardware test loop
+```
+build/host/tools/recomp/recomp.exe lift "<unpacked FEAR2.exe>" --out generated \
+    --entries tools/recomp/config/entries.txt --hooks tools/recomp/config/hooks.txt --include-dead
 
-1. Build, then copy `FEAR2.nro` to `sdmc:/switch/fear2/`. The game data and
-   `env.txt` don't change between iterations.
-2. Run the game, then pull `sdmc:/switch/fear2/fear2.log` (and
-   `fear2.prev.log`, `startup-stage.log`) off the SD card.
-3. Look at the log signals below. For rendering bugs, take a GPU capture.
+python tools/scripts/pe_rebase.py "<game dir>/ltmemory.dll" generated-modules/ltmemory.rebased.dll 0x10100000
+python tools/scripts/pe_rebase.py "<game dir>/stringeditruntime.dll" generated-modules/stringeditruntime.rebased.dll 0x10200000
 
-**GPU captures:** open Quick Settings with Plus+Minus and choose GPU Dump.
-Captures land in `sdmc:/switch/fear2/gpu-dumps/<stamp>/`. Each holds render
-target BMP/RAW files, `capture.txt`, `draws.txt` with per-draw state, and
-shader bytecode (`shaders/<sha12>.vs|ps`). The code lives in
-`shims/d3d9/bridge.cpp`.
+build/host/tools/recomp/recomp.exe lift "<game dir>/GameDatabase.dll" --out generated-modules/gamedatabase --module gamedatabase --include-dead
+build/host/tools/recomp/recomp.exe lift generated-modules/ltmemory.rebased.dll --out generated-modules/ltmemory --module ltmemory --include-dead
+build/host/tools/recomp/recomp.exe lift generated-modules/stringeditruntime.rebased.dll --out generated-modules/stringeditruntime --module stringeditruntime --include-dead
+```
 
-**Useful log signals:**
-- `read #N ... .Arch01`: asset streaming works.
-- `CreateFileA(Game\...) failed: 3`: normal loose-file probes; ignore these.
-- `LoadLibraryA: failed to load`: a real problem, usually a missing `*.rebased.dll`.
-- `tex: ... -> hr <reason>`: a texture load failure.
-- `perf: frame=`: 120-frame timing windows (p95/p99, over25/over33, fx-ms, state-ms, dip-ms, present-ms).
+Before packaging a build, `ltmemory.rebased.dll` and
+`stringeditruntime.rebased.dll` (the exact files lifted above, not the stock
+DLLs) must also ship next to `FEAR2.exe`/`GameDatabase.dll` wherever the game
+data ends up (`platform/sdl/sdl_main.cpp` loads them by that name from the
+game directory) — `tools/scripts/package_switch2.py` does not yet do this;
+it still only knows about the single-module Dirt-2-Recomp layout.
 
-## Pitfalls (read these before debugging)
+## Deploying the first build (untested on hardware)
 
-- **Silent crashes.** The Kaihen homebrew loader never invokes libnx's
-  exception handler. A hard fault ends the process with no output. If the log
-  stops with no `FATAL` line, set `RECOMP_TRACE=1` in `env.txt` to log every
-  shim call's return address. Then run `recomp disasm <unwrapped exe> <addr> 40`
-  from the last good address and read forward.
-- **Data imports.** Some msvcr80 imports are variables, not functions
-  (`_adjust_fdiv`, `__argc`, `__argv`, `_acmdln`). The game reads them with
-  `mov reg,[iat]` and no call. They need an entry in `data_import_value()`
-  (`runtime/src/loader.cpp`). A silent stop that recurs identically across
-  unrelated fixes is usually this.
-- **Never use `std::thread` on Switch.** It crashed at creation. Use
-  `SDL_CreateThread` or libnx `threadCreate`. `pthread_detach` is an ENOSYS stub.
-- **Don't grow `thread_local` state.** libnx TLS is small, and growing it
-  crashed at boot.
-- **Environment variables.** Horizon has no environment. `main()` loads
-  `sdmc:/switch/fear2/env.txt` into it with `setenv`, so read any
-  `getenv`-backed setting lazily, not during static initialization.
-- **Check ABI layouts against the game's inlined code**, not against the
-  documented headers.
-- **Don't modify SDL.** SDL's source tree has its own contributor rules. SDL
-  changes go in `third_party/patches/sdl3/`.
+`build/package/switch2/FEAR2-switch2.zip` contains only `FEAR2.nro` (game
+data is never included). To actually try it:
 
-## Runtime switches (`env.txt`)
+1. Extract the zip to the SD card so `FEAR2.nro` ends up at
+   `/switch/fear2/FEAR2.nro`.
+2. Copy the game data to `/switch/fear2/FEAR 2/` on the SD card: `FEAR2.exe`
+   (the **unwrapped** one, `FEAR2.exe.unpacked.exe`, renamed to `FEAR2.exe`),
+   `GameDatabase.dll` (original, unmodified), and the **rebased** copies
+   `ltmemory.rebased.dll` / `stringeditruntime.rebased.dll` (not the stock
+   `ltmemory.dll`/`stringeditruntime.dll` -- see "Multi-module runtime" in
+   docs/STATUS.md for why), plus the rest of the game folder (the .Arch01
+   files etc.) that FEAR2.exe reads at runtime.
+3. Launch through HBMenu via title takeover (hold R while opening an
+   installed game), same as the DiRT 2 build.
+4. Pull `sdmc:/switch/fear2/fear2.log` (and `fear2.prev.log`) off the SD
+   card afterward regardless of what happened -- this is the first real
+   signal about where it gets stuck.
 
-Most settings can be changed live in the Quick Settings panel (Plus+Minus):
-aim assist, look speed, FPS counter, frame generation, input record/replay
-and GPU dump. Diagnostic and opt-out switches:
+**Status as of 2026-12-15, now updated from real hardware testing** (this
+replaces the "never booted" expectation above): module loading,
+cross-module import linking, and the DRM/multi-module design are all
+confirmed working on real Switch 2 hardware. We are now deep into CRT
+startup bring-up -- see docs/STATUS.md's "CRT startup bring-up, one
+hardware test at a time" section for the full list of bugs found and fixed
+so far (nine rounds), and the exact disassemble-the-next-stretch workflow
+used to find them. The single most important thing learned: **this
+homebrew environment (Kaihen, not Atmosphère) never invokes our exception
+handler for a hard CPU fault -- every crash is completely silent, with zero
+log output, by design of the loader, not a bug in our code.** Do not spend
+time trying to make crash reporting work better; instead, when a test stops
+advancing with no `FATAL` line, use `recomp disasm` on the last known-good
+return address (`RECOMP_TRACE=1` in `env.txt` logs every shim call's return
+address) to read forward in plain x86 and find what runs next, exactly as
+docs/STATUS.md's section walks through twice.
 
-| Variable | Effect |
-|---|---|
-| `RECOMP_TRACE=1` | Log every shim call (very slow, startup only) |
-| `FEAR2_AIM_ASSIST_PERCENT=0..100` | Aim assist strength (0 = off) |
-| `FEAR2_FRAME_GENERATION=0/1` | Optional 2x frame interpolation |
-| `FEAR2_NATIVE_PAD=0` | Disable the engine gamepad bridge |
-| `FEAR2_PC_PROMPTS=1` | Show PC key names in prompts |
-| `FEAR2_MOTION_BLUR=1` | Restore the original motion-blur matrix (see open issues) |
-| `FEAR2_COM_CACHE=0` | Disable the D3D9 COM proxy cache |
-| `FEAR2_DIRECT_SAVE=1` | Disable save/profile write batching |
-| `FEAR2_LEGACY_AUDIO=1` | Previous per-voice SDL audio backend |
-| `FEAR2_KEEP_FRAME_QUERY=1` | Keep the engine's GPU flush polling after Present |
-| `FEAR2_PROFILE_INDIRECT=1`, `FEAR2_PROFILE_PC=1` | Sampling profilers (`runtime/src/profiler_switch.cpp`) |
-| `FEAR2_LOG_PRESENT/THREADS/WAITS=1` | Extra logging |
+## Open questions / next session
 
-Several narrowly scoped rendering workarounds each have a `FEAR2_KEEP_*` or
-`FEAR2_*=0` opt-out for comparison: decal/light depth bias, water depth,
-skinned ambient and UI state. Each is described where it was introduced in
-`docs/DEVLOG.md`.
-
-## Open issues
-
-- **Lighting:** the scene is too dark and red (about 20/255 before post-processing).
-- **Motion blur:** the engine's `k_mObjectToClip_Previous` matrix is wrong.
-  The stopgap uses the current matrix. The real cause is unknown.
-- **Depth bias leak:** late FX and decals inherit the first-person "PlayerView"
-  depth bias (-0.5, depth-bias table entry 1). Scoped guards hide the visible
-  cases (blood, water, lights), but the source of the leak isn't found. One
-  hypothesis is uninitialised render-object memory.
-- **Bullet holes** sample a white 4x4 fallback texture instead of the real one,
-  probably a name or path-resolution issue in the texture loader.
-- **Checkpoint hitch:** about 180 ms in save preparation (`00406E89` → `00439436`).
-  The actual file writes take only 3–4 ms.
-- **Missing D3DX effect state ops:** ZWRITEENABLE, alpha test,
-  stencil ref/masks, BLENDOP, SLOPESCALEDEPTHBIAS and DEPTHBIAS.
-- **DXVK patch** `dxvk-switch/0007-equal-depth-overlay-tolerance.patch` is
-  inactive by default (`FEAR2_RELAX_EQUAL_DEPTH=1`) and can probably be removed.
-
-## Documentation map
-
-- `docs/STATUS.md`: milestones and the bring-up history, including the analysis and lift numbers.
-- `docs/DEVLOG.md`: chronological hardware-test log since the first playable build.
-- `docs/SWITCH2.md`: the Switch 2 toolchain, guest memory backend and SD card layout.
-- `docs/SWITCH.md`: the Switch 1 and deko3d backends inherited from Dirt-2-Recomp. The Switch 2 build doesn't use them.
+- **Keep following the same loop** docs/STATUS.md describes: rebuild, copy
+  just `FEAR2.nro` to the SD card (the `FEAR 2/` game-data folder and
+  `env.txt` don't change between these iterations), test, read
+  `sdmc:/switch/fear2/fear2.log`, and when it stops silently, disassemble
+  forward from the last logged return address. Expect more missing CRT
+  imports and possibly more data-vs-function import bugs like
+  `_adjust_fdiv` (see `data_import_value()` in `runtime/src/loader.cpp` --
+  add more entries there if another turns up) before reaching the game's
+  own `WinMain`-equivalent.
+- **The 137 unimplemented sites in `FEAR2.exe`** (docs/STATUS.md) are still
+  unexamined — mostly dead-code noise, but the MMX ones (`movq` etc.) might
+  be real and need lifter support before anything that hits them can run.
+  If CRT startup itself ever hits one of these, it'll show as a `FATAL
+  unimplemented instruction` line, same as a missing import.
+- **GameDatabase/LTMemory/StringEditRuntime's own behavior is completely
+  unexamined** — only their PE structure (imports/exports/functions) has been
+  looked at, never their actual logic. Once the game boots far enough to
+  call into them, expect new `unknown target`/unimplemented-instruction
+  misses from these three modules too, same as the main exe.
+- **`Game/gameclient.dll` and `Game/gameserver.dll`** (2.2MB/3.4MB,
+  Lithtech's actual client/server game-logic modules) are loaded
+  *dynamically* via `LoadLibraryA`/`GetProcAddress`, not static imports --
+  they never showed up in FEAR2.exe's import table at all, so they're
+  completely unlifted and unexamined. `shims/kernel32/process.cpp`'s
+  `LoadLibraryA` shim currently just logs "not available" and returns null
+  for anything it doesn't recognize. Once CRT startup finishes and the game
+  tries to load these, expect a new, bigger phase of work: lifting two more
+  (much larger) modules and teaching `LoadLibraryA`/`GetProcAddress` to
+  resolve them the way `link_cross_module_imports()` already does for
+  static imports.

@@ -12,7 +12,7 @@ namespace d3d9 {
 // Wall time on the presenting thread only. No queries, GPU flushes or fences.
 struct RenderTicks {
     uint64_t bindings = 0, state = 0, draws = 0;
-    unsigned compact = 0, full = 0;
+    unsigned compact = 0, full = 0, planned = 0, generic = 0;
 };
 // Buffer/texture Lock statistics, all threads. A plain global (not
 // thread_local: libnx's per-thread TLS area is small, and growing RenderTicks

@@ -53,11 +53,7 @@ case "$FEAR2_BUILD_TARGET" in
         if [ "$FEAR2_BUILD_TARGET" = lift ]; then
             [ -n "${FEAR2_GAME_WIN:-}" ] || { echo "Use -GameDirectory with your PC v1.1 game folder" >&2; exit 1; }
             game=$(cygpath -u "$FEAR2_GAME_WIN")
-            # The Steam FEAR2.exe is DRM-wrapped; prefer the Steamless output when present.
-            exe="$game/FEAR2.exe"
-            [ -f "$game/FEAR2.exe.unpacked.exe" ] && exe="$game/FEAR2.exe.unpacked.exe"
-            echo "Lifting $exe (the six DLL modules are lifted separately; see README step 4)"
-            build/host-msys/tools/recomp/recomp lift "$exe" --out generated --entries tools/recomp/config/entries.txt --hooks tools/recomp/config/hooks.txt --include-dead
+            build/host-msys/tools/recomp/recomp lift "$game/FEAR2.exe" --out generated --entries tools/recomp/config/entries.txt --hooks tools/recomp/config/hooks.txt --include-dead
         fi ;;
     *) bash tools/scripts/build_switch2.sh "$FEAR2_BUILD_TARGET" ;;
 esac

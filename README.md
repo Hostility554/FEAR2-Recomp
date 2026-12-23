@@ -34,7 +34,7 @@ Captured from the port running on a real Switch 2.
 
 ## Status
 
-**Playable on real Switch 2 hardware.** Levels load and render lit. Combat, physics, audio, saves and controller input (with Switch button prompts and optional aim assist) all work. It runs at about 30–35 FPS at 2560x1440 internal resolution, with dips in heavy combat and a short hitch at checkpoints.
+**Playable on real Switch 2 hardware.** Levels load and render lit. Combat, physics, audio (including complete dialogue lines), saves and controller input (with Switch button prompts and aim assist presets) all work. On Maximum settings at 1280x720 it averages about 50 FPS in normal play and about 40-45 FPS in the heaviest fights, with a short hitch at checkpoints.
 
 Known issues: lighting is too dark and red, motion blur uses a stopgap, bullet holes show a placeholder texture, and some FX inherit the wrong depth bias. See [HANDOVER.md](HANDOVER.md) for the full list and [docs/STATUS.md](docs/STATUS.md) for milestones.
 
@@ -159,13 +159,13 @@ The game creates these files and folders in `sdmc:/switch/fear2/`:
 
 - `fear2.log` / `fear2.prev.log`: logs. Read these first if something goes wrong.
 - `C/Users/Player/Documents/...`: settings and saves.
-- `env.txt` (optional): `KEY=VALUE` runtime switches, e.g. `FEAR2_AIM_ASSIST_PERCENT=60`, `RECOMP_TRACE=1`.
+- `env.txt` (optional): `KEY=VALUE` runtime switches, e.g. `FEAR2_AIM_ASSIST_LEVEL=1` (0 LOW, 1 STANDARD, 2 HIGH), `FEAR2_LOOK_SPEED=100`, `RECOMP_TRACE=1`.
 
 ### Controls
 
 Joy-Con / Pro Controller work out of the box, using a console-style layout. In menus, the left stick and D-pad navigate, **B** confirms and **A** goes back. **Minus** opens the PDA in gameplay.
 
-**Plus + Minus** opens the Quick Settings panel. It has aim assist strength, look speed, an FPS counter, optional frame generation, input record/replay and GPU capture. Settings save when the panel closes. The v0.1.2 pre-release also adds **CPU Mode**: FAST (default), BASE (try this if FAST causes problems) and TURBO (FAST with lower lighting quality; some lights may disappear).
+**Plus + Minus** opens the Quick Settings panel: **AIM ASSIST** (LOW / STANDARD / HIGH - shot assist, ZL snap and target tracking in one preset), **LOOK SPEED** (10-200%, 100% in the middle), FPS counter, controller, motion blur, AUTO TEST (benchmark), MARK ISSUE (log marker) and GPU capture. Settings save when the panel closes.
 
 ## Debugging
 

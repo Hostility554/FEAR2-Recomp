@@ -87,6 +87,19 @@ struct Source {
 
     uint32_t callback = 0;
     uint32_t completions = 0;
+    uint64_t start_ms = 0;   // SDL ticks when the voice first started (audio-cut diagnostics)
+    uint64_t create_ms = 0, first_submit_ms = 0;
+    unsigned buffers_total = 0;  // buffers ever submitted (streamed lines refill a ring)
+    bool eos = false;            // a buffer carried XAUDIO2_END_OF_STREAM
+    uint32_t context = 0;        // last buffer context = driver stream object ([+0xDC] voice, [+0xD8] length s)
+
+    // Bytes mixed so far, without retiring buffers or calling back into the guest.
+    uint64_t peek_consumed() const {
+        if (channel) return channel->consumed.load(std::memory_order_acquire);
+        if (!stream) return 0;
+        const int queued = SDL_GetAudioStreamQueued(stream);
+        return (queued < 0 || uint64_t(queued) > submitted) ? 0 : submitted - queued;
+    }
 
     // The audio worker polls GetState before trying to fill the other half
     // (608230 -> 6055E5 -> 6080DB). OnBufferEnd advances context+138.
@@ -141,6 +154,7 @@ void SDLCALL mix_request(void* context, SDL_AudioStream* output, int bytes, int)
     if (bytes<=0) return;
     const auto rate=unsigned(g_device_spec.freq);
     unsigned remaining=unsigned(bytes)/frameBytes;
+    const auto started=pcm::Clock::now();
     mixer.callback(remaining,rate);
     // One producer on the SDL playback thread. Never queue speculative audio.
     static float stereo[512*2];
@@ -153,6 +167,8 @@ void SDLCALL mix_request(void* context, SDL_AudioStream* output, int bytes, int)
         }
         remaining-=n;
     }
+    pcm::Stats::high(mixer.stats.callbackUs,pcm::Stats::elapsed(started,pcm::Clock::now()));
+    mixer.stats.pulls.fetch_add(1,std::memory_order_relaxed);
 }
 #endif
 
@@ -250,11 +266,105 @@ void queue_audio(AudioCommand::Op op, SDL_AudioStream* stream) {
     SDL_SignalCondition(control_cv);
 }
 
-uint32_t destroy_voice(X86*, const Args& a) {
+// 2026-12-23: dialogue sometimes ends early ("Need to haul ass" -> "Need to haul"). Log every stop,
+// flush or destroy that discards queued audio, with how long the voice had been playing.
+// First six code-looking dwords on the guest stack: the game call chain that stopped the voice.
+void guest_chain(X86* c, char* out, size_t n) {
+    out[0] = 0;
+    if (!c || !rt::guest_span_backed(c->esp, 1024)) return;
+    size_t used = 0;
+    int k = 0;
+    for (uint32_t a = c->esp; a < c->esp + 1024 && k < 6; a += 4) {
+        const uint32_t w = rd32(a);
+        if ((w >= 0x00401000u && w < 0x006C0000u) || (w >= 0x10300000u && w < 0x10C00000u)) {
+            used += std::snprintf(out + used, n - used, "%s%08X", k ? "<" : "", w);
+            ++k;
+        }
+    }
+}
+
+// 2026-12-24: streamed lines (ring of buffers) never have much queued, so report_cut cannot see them end early.
+// Log every end of a streamed voice: audio played vs the driver's expected length ([context+0xD8] seconds).
+void report_stream_end(uint32_t voice, const Source& v, const char* op, X86* c = nullptr) {
+    if (v.buffers_total < 3 || !v.stride || v.spec.freq <= 0) return;
+    static unsigned logged = 0;
+    static uint32_t last_voice = 0;
+    if (voice == last_voice || logged >= 1500) return;
+    last_voice = voice;
+    ++logged;
+    const double bytes_per_ms = double(v.stride) * v.spec.freq / 1000.0;
+    const uint64_t done = v.peek_consumed();
+    double expected_ms = -1.0;
+    if (v.context && rt::guest_span_backed(v.context, 0xE0) && rd32(v.context + 0xDC) == voice) {
+        const uint32_t bits = rd32(v.context + 0xD8);
+        float f;
+        std::memcpy(&f, &bits, 4);
+        expected_ms = double(f) * 1000.0;
+    }
+    char chain[96];
+    guest_chain(c, chain, sizeof chain);
+    rt::log("audio-stream: voice %08X op=%s played-ms=%.0f submitted-ms=%.0f expected-ms=%.0f buffers=%u eos=%d "
+            "rate=%d ch=%d since-start-ms=%.0f caller=%s", voice, op, double(done) / bytes_per_ms,
+            double(v.submitted) / bytes_per_ms, expected_ms, v.buffers_total, v.eos ? 1 : 0, v.spec.freq,
+            v.spec.channels, v.start_ms ? double(SDL_GetTicks() - v.start_ms) : -1.0, chain);
+}
+
+void report_cut(uint32_t voice, const Source& v, const char* op, X86* c = nullptr) {
+    if (!v.stride || v.spec.freq <= 0) return;
+    const uint64_t done = v.peek_consumed();
+    if (v.submitted <= done) return;
+    const double bytes_per_ms = double(v.stride) * v.spec.freq / 1000.0;
+    const double cut_ms = double(v.submitted - done) / bytes_per_ms;
+    const double played_ms = double(done) / bytes_per_ms, total_ms = double(v.submitted) / bytes_per_ms;
+    // 2026-12-23 run 2: firefight voice stealing (sounds stopped after tens of ms) filled the first 120 lines.
+    // Dialogue cuts lose the last word: keep only sounds of >=600 ms stopped in their last 60% (cut <= 2.5 s),
+    // and log once per voice (stop and destroy of the same voice report together).
+    // 2026-12-24: streamed lines can be stopped with most of their submitted audio queued; log every stop of a
+    // sound >=600 ms that discards >=100 ms (once per voice).
+    if (cut_ms < 100.0 || total_ms < 600.0) return;
+    static unsigned logged = 0;
+    static uint32_t last_voice = 0;
+    if (voice == last_voice || logged >= 1500) return;
+    last_voice = voice;
+    ++logged;
+    const uint64_t now = SDL_GetTicks();
+    const double since_ms = v.start_ms ? double(now - v.start_ms) : -1.0;
+    const double create_to_start = (v.start_ms && v.create_ms) ? double(v.start_ms) - double(v.create_ms) : -1.0;
+    const double submit_to_start = (v.start_ms && v.first_submit_ms) ? double(v.start_ms) - double(v.first_submit_ms) : -1.0;
+    char chain[96];
+    guest_chain(c, chain, sizeof chain);
+    rt::log("audio-cut: voice %08X op=%s cut-ms=%.0f played-ms=%.0f submitted-ms=%.0f since-start-ms=%.0f "
+            "create-to-start-ms=%.0f submit-to-start-ms=%.0f buffers=%u starved=%u rate=%d ch=%d gain=%.2f caller=%s",
+            voice, op, cut_ms, played_ms, total_ms, since_ms, create_to_start, submit_to_start, unsigned(v.ends.size()),
+            v.channel ? v.channel->starved.load(std::memory_order_relaxed) : 0u, v.spec.freq, v.spec.channels,
+            v.gain, chain);
+}
+
+// Let a nearly finished longer sound play out instead of cutting its last word (FEAR2_AUDIO_TAILS=0 disables).
+bool keep_tail(const Source& v) {
+    // Off by default since the engine keep-alive (fear2_sound_keepalive) fixes the cause; FEAR2_AUDIO_TAILS=1 enables.
+    static const bool enabled = [] { const char* e = std::getenv("FEAR2_AUDIO_TAILS"); return e && e[0] == '1'; }();
+    if (!enabled || !v.channel || !v.stride || v.spec.freq <= 0) return false;
+    const uint64_t done = v.peek_consumed();
+    if (v.submitted <= done) return false;
+    const double bytes_per_ms = double(v.stride) * v.spec.freq / 1000.0;
+    const double cut_ms = double(v.submitted - done) / bytes_per_ms, total_ms = double(v.submitted) / bytes_per_ms;
+    return total_ms >= 600.0 && double(done) / bytes_per_ms >= 0.4 * total_ms && cut_ms <= 1500.0;
+}
+
+uint32_t destroy_voice(X86* c, const Args& a) {
     VoiceLock lock;
     auto it = sources.find(a[0]);
     if (it != sources.end()) {
-        if (it->second.channel) mix_bus.load()->detach(it->second.channel);
+        report_cut(a[0], it->second, "destroy", c);
+        report_stream_end(a[0], it->second, "destroy", c);
+        if (it->second.channel && keep_tail(it->second)) {
+            // Detached by the mixer once empty. Make sure it is running (a preceding Stop kept it going too).
+            it->second.channel->start(true);
+            it->second.channel->drain.store(true, std::memory_order_relaxed);
+            static unsigned tails = 0;
+            if (tails++ < 200) rt::log("audio-tail: voice %08X destroyed near its end, letting the last audio play", a[0]);
+        } else if (it->second.channel) mix_bus.load()->detach(it->second.channel);
         if (it->second.stream) queue_audio(AudioCommand::Destroy, it->second.stream);
         sources.erase(it);
     }
@@ -263,23 +373,28 @@ uint32_t destroy_voice(X86*, const Args& a) {
 }
 
 template<bool Start>
-uint32_t run_voice(X86*, const Args& a) {
+uint32_t run_voice(X86* c, const Args& a) {
     VoiceLock lock;
     auto it = sources.find(a[0]);
     if (it == sources.end()) return kSOk;
     auto& v = it->second;
     if (v.started == Start) return kSOk;  // no change: skip the device call entirely
+    if (!Start) { report_cut(a[0], v, "stop", c); report_stream_end(a[0], v, "stop", c); }
+    else if (!v.start_ms) v.start_ms = SDL_GetTicks();
     v.started = Start;
-    if (v.channel) v.channel->start(Start);
+    // A Stop near the end of a longer sound (immediately followed by DestroyVoice in the logs) lets the
+    // tail finish; Start resumes normally and Flush clears.
+    if (v.channel && !(!Start && keep_tail(v))) v.channel->start(Start);
     if (v.stream) queue_audio(Start ? AudioCommand::Resume : AudioCommand::Pause, v.stream);
     return kSOk;
 }
 
-uint32_t flush_voice(X86*, const Args& a) {
+uint32_t flush_voice(X86* c, const Args& a) {
     VoiceLock lock;
     auto it = sources.find(a[0]);
     if (it != sources.end()) {
         auto& v = it->second;
+        report_cut(a[0], v, "flush", c);
         if (v.channel) v.channel->clear();
         if (v.stream) SDL_ClearAudioStream(v.stream);
         v.ends.clear();
@@ -331,8 +446,12 @@ uint32_t submit_buffer(X86* c, const Args& a) {
     auto* pcmData=rt::host_ptr(data+first*v.stride);
     if (v.channel ? !v.channel->put(pcmData,count) : !SDL_PutAudioStreamData(v.stream,pcmData,int(count)))
         return kEInvalidArg;
+    if (!v.first_submit_ms) v.first_submit_ms = SDL_GetTicks();
     v.submitted += count;
     v.ends.push_back({v.submitted, rd32(buf + 32)});
+    ++v.buffers_total;
+    v.context = rd32(buf + 32);
+    if (rd32(buf) & 0x40) v.eos = true;
     if (v.stream && (rd32(buf) & 0x40)) SDL_FlushAudioStream(v.stream);
     if (v.completions) {
         // A successful refill beyond the initial pair proves the ring moved.
@@ -434,6 +553,7 @@ uint32_t create_voice(X86*, const Args& a) {
     VoiceLock lock;
     if (format && ch && ch <= 8 && rate >= 8000 && rate <= 192000 && rd16(fmt + 12) == ch * bits / 8) {
         auto& v = sources[rd32(a[1])];
+        v.create_ms = SDL_GetTicks();
         v.spec = {format, int(ch), int(rate)};
         v.stride = ch * bits / 8;
         // CreateSourceVoice(..., pCallback, ...) at 607A0A. The callback
@@ -558,13 +678,18 @@ bool equals_guid(uint32_t guest, const uint8_t (&guid)[16]) {
 
 #if defined(__SWITCH2__)
 namespace shim {
+unsigned take_audio_gap_us() {
+    auto* mixer=mix_bus.load(std::memory_order_acquire);
+    return mixer ? mixer->stats.windowGapUs.exchange(0,std::memory_order_relaxed) : 0;
+}
 void report_audio() {
     auto* mixer=mix_bus.load(std::memory_order_acquire);
     if (!mixer) return;
     auto& s=mixer->stats;
-    rt::log("audio: starts=%u peak-playing=%u max-start-ms=%.2f max-gap-ms=%.2f late=%u errors=%u",
+    rt::log("audio: starts=%u peak-playing=%u max-start-ms=%.2f max-gap-ms=%.2f late=%u errors=%u max-callback-ms=%.3f pulls=%u direct-blocks=%u",
             s.starts.exchange(0),s.peak.exchange(0),s.delayUs.exchange(0)*.001,
-            s.gapUs.exchange(0)*.001,s.late.exchange(0),s.errors.exchange(0));
+            s.gapUs.exchange(0)*.001,s.late.exchange(0),s.errors.exchange(0),s.callbackUs.exchange(0)*.001,
+            s.pulls.exchange(0),s.direct.exchange(0));
 }
 }
 #endif
@@ -587,6 +712,22 @@ uint32_t audio_create_com_instance(uint32_t clsid, uint32_t iid, uint32_t output
     if (dsound && !equals_guid(iid, kIDirectSound8)) return kENoInterface;
     wr32(output, xaudio ? make_xaudio2() : make_directsound());
     return kSOk;
+}
+
+// Dialogue guard (runtime/src/cpu.cpp fear2_dialogue_guard): audio still queued on a guest voice, in ms at the
+// voice's playback rate. Returns -1 for an unknown voice. total_ms = all submitted audio, started = voice running.
+extern "C" int fear2_voice_remaining_ms(uint32_t voice, int* total_ms, int* started) {
+    std::lock_guard<std::mutex> lock{voice_mu};
+    auto it = sources.find(voice);
+    if (it == sources.end()) return -1;
+    const Source& v = it->second;
+    if (!v.stride || v.spec.freq <= 0) return -1;
+    const double rate = v.ratio > 0.05f ? double(v.ratio) : 1.0;
+    const double bytes_per_ms = double(v.stride) * v.spec.freq * rate / 1000.0;
+    const uint64_t done = v.peek_consumed();
+    if (total_ms) *total_ms = int(double(v.submitted) / bytes_per_ms);
+    if (started) *started = v.started ? 1 : 0;
+    return v.submitted > done ? int(double(v.submitted - done) / bytes_per_ms) : 0;
 }
 
 #include "acm.inc"

@@ -4,6 +4,11 @@
 // bytecode assembled by tools/scripts/sm3asm.py. ID3DXConstantTable is built
 // from a shader's CTAB block and works for any SM1-3 bytecode, including the
 // precompiled shader packs.
+#if defined(__SWITCH2__)
+#include "recomp/experiments.h"
+#include "visual_toggles.h"
+#include "recomp/performance_mode.h"
+#endif
 #include <d3d9.h>
 
 #include <algorithm>
@@ -12,6 +17,7 @@
 #include <atomic>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../guest_com.h"
@@ -741,7 +747,10 @@ void run_preshader(const Preshader& pres, const std::vector<float>& inputs, std:
 }
 
 struct EffectSnapshot;
+struct RegisterPlan;
 struct EffectPassShaders {
+    bool layout_checked = false;
+    std::shared_ptr<const RegisterPlan> layout;
     d3d9::DepthPass depth_pass = d3d9::DepthPass::None;
     bool snapshot_checked = false;
     std::shared_ptr<EffectSnapshot> snapshot;
@@ -755,6 +764,8 @@ struct EffectPassShaders {
     Table vertex_ctab, pixel_ctab;
     bool has_vertex_ctab = false, has_pixel_ctab = false;
     bool preshaders_parsed = false;
+    // Measurement only: registers packed by this pass's previous CommitChanges.
+    std::vector<float> last_commit;
     std::shared_ptr<Preshader> vertex_pres, pixel_pres;
 };
 // The effect format stores sampler, sampler1D, sampler2D, sampler3D
@@ -762,6 +773,9 @@ struct EffectPassShaders {
 constexpr bool sampler_type(uint32_t type) { return type >= 10 && type <= 14; }
 struct EffectShaders {
     std::shared_ptr<EffectSnapshot> restoring;
+    // Merged restore plans for multi-pass techniques, indexed by technique.
+    std::vector<std::shared_ptr<EffectSnapshot>> multi;
+    std::vector<uint8_t> multi_checked;
     IDirect3DStateBlock9* saved = nullptr;
     IDirect3DDevice9* device = nullptr;
     IDirect3DVertexShader9* vertex = nullptr;
@@ -835,6 +849,23 @@ struct EffectHandleRef {
 };
 std::unordered_map<uint32_t, EffectMeta> g_effect_meta;
 std::unordered_map<uint32_t, EffectHandleRef> g_effect_handles;
+// Direct-mapped cache in front of g_effect_handles (guarded by g_effect_mu like the map).
+// Map nodes are stable; any erase clears the cache.
+struct HandleCacheSlot { uint32_t handle = 0; EffectHandleRef* ref = nullptr; };
+HandleCacheSlot g_handle_cache[4096];
+EffectHandleRef* find_handle_ref(uint32_t handle) {
+    if (!fear2_experiment(FEAR2_EXP_HANDLE_CACHE)) {
+        const auto it = g_effect_handles.find(handle);
+        return it == g_effect_handles.end() ? nullptr : &it->second;
+    }
+    HandleCacheSlot& slot = g_handle_cache[((handle >> 2) ^ (handle >> 14)) & 4095u];
+    if (slot.ref && slot.handle == handle) return slot.ref;
+    const auto it = g_effect_handles.find(handle);
+    if (it == g_effect_handles.end()) return nullptr;
+    slot = {handle, &it->second};
+    return slot.ref;
+}
+void clear_handle_cache() { for (auto& slot : g_handle_cache) slot = {}; }
 
 // Effect pools: parameters flagged D3DX_PARAMETER_SHARED have one value across every
 // effect created with the same pool (FEAR 2 sets the static light volumes, fog, exposure,
@@ -1212,6 +1243,7 @@ void release_effect_metadata(uint32_t object) {
         handles.swap(it->second.handles);
         strings.swap(it->second.strings);
         for (uint32_t h : handles) g_effect_handles.erase(h);
+        clear_handle_cache();
         g_effect_meta.erase(it);
     }
     for (uint32_t p : handles) rt::heap_free(p);
@@ -1599,6 +1631,38 @@ struct EffectSnapshot {
     }
     ~EffectSnapshot() { clear_refs(); }
 
+    // Multi-pass technique: restore the union of what any pass writes.
+    // Each pass must qualify on its own; duplicates are dropped.
+    bool prepare_passes(const EffectMeta& m, const std::vector<uint32_t>& indices,
+                        const std::vector<EffectPassShaders>& shaders) {
+        size_t nvs = 0, nps = 0;
+        for (uint32_t index : indices) {
+            if (index >= shaders.size() || !shaders[index].preshaders_parsed) return false;
+            EffectSnapshot part;
+            if (!part.prepare(m, index, shaders[index])) return false;
+            for (const auto& r : part.render) {
+                bool seen = false;
+                for (const auto& have : render) seen |= have.type == r.type;
+                if (!seen) render.push_back({r.type});
+            }
+            for (const auto& t : part.textures) {
+                bool seen = false;
+                for (const auto& have : textures) seen |= have.slot == t.slot;
+                if (!seen) textures.push_back({t.slot});
+            }
+            for (const auto& s : part.samplers) {
+                bool seen = false;
+                for (const auto& have : samplers) seen |= have.slot == s.slot && have.type == s.type;
+                if (!seen) samplers.push_back({s.slot, s.type});
+            }
+            if (part.vs.size() > nvs) nvs = part.vs.size();
+            if (part.ps.size() > nps) nps = part.ps.size();
+        }
+        vs.resize(nvs);
+        ps.resize(nps);
+        return true;
+    }
+
     bool capture(IDirect3DDevice9* d) {
         auto fail = [&]() { clear_refs(); return false; };
         if (FAILED(d->GetVertexShader(&vertex)) || FAILED(d->GetPixelShader(&pixel))) return fail();
@@ -1625,20 +1689,46 @@ struct EffectSnapshot {
     }
 };
 
-bool capture_effect_state(EffectShaders& shaders, const EffectMeta& m) {
+// why (optional) names the reason a compact snapshot could not be used.
+bool capture_effect_state(EffectShaders& shaders, const EffectMeta& m, const char** why = nullptr) {
 #if defined(__SWITCH2__)
+    auto fail = [&](const char* reason) { if (why) *why = reason; return false; };
     static const bool full = std::getenv("FEAR2_FULL_STATEBLOCK") != nullptr;
     const auto& passes = m.techniques[m.current_technique].passes;
     static const bool full_ui = std::getenv("FEAR2_FULL_UI_STATE") != nullptr;
-    if (full || (m.gfx && full_ui) || passes.size() != 1 || passes[0] >= shaders.pass_shaders.size()) return false;
+    if (full || (m.gfx && full_ui)) return fail("forced");
+    if (passes.size() > 1) {
+        const uint32_t t = m.current_technique;
+        if (shaders.multi.size() <= t) { shaders.multi.resize(t + 1); shaders.multi_checked.resize(t + 1, 0); }
+        if (!shaders.multi_checked[t]) {
+            // Later passes are parsed at their first BeginPass; retry until all are.
+            for (uint32_t index : passes)
+                if (index >= shaders.pass_shaders.size() || !shaders.pass_shaders[index].preshaders_parsed)
+                    return fail("preshaders-unparsed");
+            auto candidate = std::make_shared<EffectSnapshot>();
+            if (candidate->prepare_passes(m, passes, shaders.pass_shaders)) shaders.multi[t] = std::move(candidate);
+            shaders.multi_checked[t] = 1;
+        }
+        auto& snap = shaders.multi[t];
+        if (!snap) return fail("multi-pass");
+        if (snap.use_count() != 1) return fail("nested-begin");
+        if (!snap->capture(shaders.device)) return fail("capture-failed");
+        shaders.restoring = snap;
+        ++d3d9::render_ticks.compact;
+        return true;
+    }
+    if (passes.empty()) return fail("multi-pass");
+    if (passes[0] >= shaders.pass_shaders.size()) return fail("no-pass-shaders");
     auto& p = shaders.pass_shaders[passes[0]];
-    if (!p.preshaders_parsed) return false;
+    if (!p.preshaders_parsed) return fail("preshaders-unparsed");
     if (!p.snapshot_checked) {
         auto candidate = std::make_shared<EffectSnapshot>();
         if (candidate->prepare(m, passes[0], p)) p.snapshot = std::move(candidate);
         p.snapshot_checked = true;
     }
-    if (!p.snapshot || p.snapshot.use_count() != 1 || !p.snapshot->capture(shaders.device)) return false;
+    if (!p.snapshot) return fail("snapshot-unsupported");
+    if (p.snapshot.use_count() != 1) return fail("nested-begin");
+    if (!p.snapshot->capture(shaders.device)) return fail("capture-failed");
     shaders.restoring = p.snapshot;
     ++d3d9::render_ticks.compact;
     return true;
@@ -1656,6 +1746,7 @@ HRESULT apply_effect_block(IDirect3DDevice9* dev, IDirect3DStateBlock9* block) {
     if (dev && d3d9::guard_scene_bias() &&
         !FAILED(dev->GetRenderState(D3DRS_DEPTHBIAS, &bias)) &&
         !FAILED(dev->GetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, &slope))) {
+        fear2_geom_bump();
         const HRESULT hr = block->Apply();
         if (FAILED(hr)) return hr;
         DWORD restored;
@@ -1670,6 +1761,7 @@ HRESULT apply_effect_block(IDirect3DDevice9* dev, IDirect3DStateBlock9* block) {
         return hr;
     }
 #endif
+    fear2_geom_bump();
     return block->Apply();
 }
 
@@ -1677,15 +1769,113 @@ HRESULT apply_effect_block(IDirect3DDevice9* dev, IDirect3DStateBlock9* block) {
 // The device calls below run outside g_effect_mu. A nested or concurrent bind
 // gets private storage until the outermost call has finished its uploads.
 struct ConstantUpload { bool pixel; uint32_t set, reg, count; size_t offset; };
+// Compile the immutable CTAB layout once per pass. Never cache a pointer
+// into an effect pool or the value itself. All uploads still run on each bind.
+struct RegisterPlan {
+    struct Field {
+        uint32_t param, words, offset, count;
+        uint16_t rows,cols;
+        enum Kind { Direct, Short, Columns } kind;
+    };
+    std::vector<Field> fields;
+    std::vector<ConstantUpload> ranges;
+    std::vector<uint32_t> samplers[2];
+    size_t words=0;
+
+    bool compile(EffectMeta& meta,Table& table,unsigned stage) {
+        for (size_t i=0;i<table.constants.size();++i) {
+            auto& c=table.constants[i];
+            resolve_binding(meta,c);
+            if (c.parameter_index==~0u || !c.count) {
+                if (c.set==RS_SAMPLER && c.parameter_index!=~0u) samplers[stage].push_back(i);
+                continue;
+            }
+            if (c.set==RS_SAMPLER) { samplers[stage].push_back(i); continue; }
+            if (c.set!=RS_FLOAT4 || !c.rows || !c.cols || c.cols>4 || c.rows>4) return false;
+            size_t n=meta.params[c.parameter_index].read_value().size()/4;
+            if (!n || n>65536) return false;
+            Field f{c.parameter_index,uint32_t(n),uint32_t(words),0,c.rows,c.cols,Field::Direct};
+            if (c.cols==4 && (c.cls==C_MATRIX_ROWS || c.cls==C_VECTOR) && n%(c.rows*4)==0) {
+                f.count=std::min<size_t>(c.count,n/4);
+            } else if (c.cls==C_MATRIX_COLUMNS && n%(c.rows*c.cols)==0) {
+                f.count=std::min<size_t>(c.count,n/c.rows);
+                f.kind=Field::Columns;
+            } else if ((c.cls==C_MATRIX_ROWS || (c.rows==1 && (c.cls==C_SCALAR || c.cls==C_VECTOR))) &&
+                       n%(c.rows*c.cols)==0) {
+                f.count=std::min<size_t>(c.count,n/c.cols);
+                f.kind=Field::Short;
+            } else return false;
+            if (!f.count || words+4*f.count>4*(256+224)) return false;
+            fields.push_back(f);
+            if (!ranges.empty() && ranges.back().pixel==table.pixel &&
+                ranges.back().reg+ranges.back().count==c.reg) ranges.back().count+=f.count;
+            else ranges.push_back({table.pixel,RS_FLOAT4,c.reg,f.count,words});
+            words+=4*f.count;
+        }
+        return true;
+    }
+    bool pack(const EffectMeta& meta,std::vector<float>& dst) const {
+        dst.resize(words);
+        for (auto& f:fields) {
+            const auto& bytes=meta.params[f.param].read_value();
+            if (bytes.size()/4!=f.words) { dst.clear(); return false; }
+            float* out=dst.data()+f.offset;
+            const auto* src=bytes.data();
+            if (f.kind==Field::Direct) {
+                std::memcpy(out,src,16*f.count);
+            } else if (f.kind==Field::Short) {
+                for (unsigned i=0;i<f.count;++i) {
+                    std::memset(out+4*i,0,16);
+                    std::memcpy(out+4*i,src+4*i*f.cols,4*f.cols);
+                }
+            } else if (f.rows==4 && f.cols==4 && !(f.count%4)) {
+                for (unsigned i=0;i<f.count;i+=4) {
+                    uint32_t m[16],t[16];
+                    std::memcpy(m,src+16*i,sizeof m);
+                    for (unsigned y=0;y<4;++y)
+                        for (unsigned x=0;x<4;++x) t[4*y+x]=m[4*x+y];
+                    std::memcpy(out+4*i,t,sizeof t);
+                }
+            } else {
+                for (unsigned i=0;i<f.count;++i) {
+                    const unsigned origin=(i/f.cols)*f.rows*f.cols + i%f.cols;
+                    std::memset(out+4*i,0,16);
+                    for (unsigned j=0;j<f.rows;++j)
+                        std::memcpy(out+4*i+j,src+4*(origin+j*f.cols),4);
+                }
+            }
+        }
+        return true;
+    }
+};
+
 struct SamplerUpload { uint32_t index, texture; size_t first, end; };
 struct PresJob { std::shared_ptr<Preshader> pres; bool pixel = false; std::vector<float> inputs; };
+// Cached within the exclusive workspace lease. Never skip device uploads:
+// another effect can overwrite the same register between draws.
+struct PresResult {
+    std::weak_ptr<Preshader> owner;
+    const Preshader* key = nullptr;
+    std::vector<float> inputs, out;
+    std::vector<bool> written;
+    bool matches(const PresJob& job) const {
+        return key == job.pres.get() && !owner.expired() &&
+               inputs.size() == job.inputs.size() &&
+               (inputs.empty() || std::memcmp(inputs.data(), job.inputs.data(), inputs.size()*sizeof(float)) == 0);
+    }
+    void remember(const PresJob& job) {
+        owner = job.pres;
+        key = job.pres.get();
+        inputs = job.inputs;
+    }
+};
 struct EffectWorkspace {
+    PresResult results[64];
     std::vector<RenderCommand> states;
     std::vector<SamplerCommand> commands;
-    std::vector<float> registers, scratch, out, temps;
+    std::vector<float> registers, scratch, temps;
     std::vector<int> integers;
     std::vector<BOOL> booleans;
-    std::vector<bool> written;
     std::vector<ConstantUpload> constants;
     std::vector<SamplerUpload> samplers;
     PresJob jobs[2]; // vertex, pixel
@@ -1765,8 +1955,27 @@ uint32_t bind_effect_shaders(uint32_t object, bool commit, uint32_t pass_index=0
             auto& bound=meta->second.bound_textures;
             if (!commit) bound.clear();
             bool ambientTexture=false;
-            const auto collect = [&](Table& table) {
-                for (Constant& c : table.constants) {
+            const RegisterPlan* plan=nullptr;
+#if defined(__SWITCH2__)
+            if (fear2_perf_mode() && !trace) {
+                if (!pass.layout_checked) {
+                    auto candidate=std::make_shared<RegisterPlan>();
+                    if ((!pass.has_vertex_ctab || candidate->compile(meta->second,pass.vertex_ctab,0)) &&
+                        (!pass.has_pixel_ctab || candidate->compile(meta->second,pass.pixel_ctab,1)))
+                        pass.layout=std::move(candidate);
+                    pass.layout_checked=true;
+                }
+                if (pass.layout && pass.layout->pack(meta->second,registers)) {
+                    plan=pass.layout.get();
+                    constants=plan->ranges;
+                    ++d3d9::render_ticks.planned;
+                } else ++d3d9::render_ticks.generic;
+            }
+#endif
+            const auto collect = [&](Table& table,unsigned stage) {
+                const size_t entries=plan ? plan->samplers[stage].size() : table.constants.size();
+                for (size_t i=0;i<entries;++i) {
+                    Constant& c=table.constants[plan ? plan->samplers[stage][i] : i];
                     resolve_binding(meta->second, c);
                     if (c.parameter_index == ~0u) continue;
                     const auto& param = meta->second.params[c.parameter_index];
@@ -1810,8 +2019,27 @@ uint32_t bind_effect_shaders(uint32_t object, bool commit, uint32_t pass_index=0
                     constants.push_back({table.pixel, c.set, c.reg, count, offset});
                 }
             };
-            if (pass.has_vertex_ctab) collect(pass.vertex_ctab);
-            if (pass.has_pixel_ctab) collect(pass.pixel_ctab);
+            if (pass.has_vertex_ctab) collect(pass.vertex_ctab,0);
+            if (pass.has_pixel_ctab) collect(pass.pixel_ctab,1);
+#if defined(__SWITCH2__)
+            if (commit) {
+                // Size the potential of skipping unchanged constant uploads:
+                // how often a commit packs exactly what this pass packed last
+                // time (upper bound; other effects may have run in between).
+                static std::atomic<unsigned> commits{0}, identical{0};
+                static std::atomic<uint64_t> floats{0};
+                const bool same = pass.last_commit.size() == registers.size() &&
+                    (registers.empty() || std::memcmp(pass.last_commit.data(), registers.data(),
+                                                      registers.size() * sizeof(float)) == 0);
+                if (!same) pass.last_commit.assign(registers.begin(), registers.end());
+                identical.fetch_add(same ? 1u : 0u, std::memory_order_relaxed);
+                floats.fetch_add(registers.size(), std::memory_order_relaxed);
+                const unsigned n = commits.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n % 20000 == 0)
+                    rt::log("effect: commit stats %u commits, identical-to-previous=%u (%.1f%%), avg-floats=%.1f",
+                            n, identical.load(), 100.0 * identical.load() / n, double(floats.load()) / n);
+            }
+#endif
             if (pass.ambient_pixel) {
                 select_ambient = true;
                 if (ambientTexture) {
@@ -1925,9 +2153,14 @@ uint32_t bind_effect_shaders(uint32_t object, bool commit, uint32_t pass_index=0
     // Preshader outputs: the float constants the shader's own CTAB leaves out.
     for (const PresJob& job : workspace.jobs) {
         if (!job.pres) continue;
-        auto& out = workspace.out;
-        auto& written = workspace.written;
-        run_preshader(*job.pres, job.inputs, out, written, workspace.temps);
+        const uintptr_t id = reinterpret_cast<uintptr_t>(job.pres.get());
+        auto& result = workspace.results[((id >> 4) ^ (id >> 10)) & 63];
+        auto& out = result.out;
+        auto& written = result.written;
+        if (!result.matches(job)) {
+            run_preshader(*job.pres, job.inputs, out, written, workspace.temps);
+            result.remember(job);
+        }
         for (uint32_t r = 0; r < written.size();) {
             if (!written[r]) { ++r; continue; }
             uint32_t e = r;
@@ -1984,29 +2217,29 @@ uint32_t effect_creator_string() {
 }
 
 bool find_effect_handle_locked(uint32_t object, uint32_t handle, EffectHandleType type, uint32_t* index) {
-    const auto it = g_effect_handles.find(handle);
-    if (it == g_effect_handles.end() || it->second.object != object || it->second.type != type) return false;
-    if (index) *index = it->second.index;
+    EffectHandleRef* const it = find_handle_ref(handle);
+    if (!it || it->object != object || it->type != type) return false;
+    if (index) *index = it->index;
     return true;
 }
 
 bool copy_effect_param_value(uint32_t object, uint32_t handle, std::vector<uint8_t>& value) {
     std::lock_guard lk(g_effect_mu);
-    const auto ref = g_effect_handles.find(handle);
-    if (ref == g_effect_handles.end() || ref->second.object != object || ref->second.type != EffectHandleType::Parameter) return false;
+    EffectHandleRef* const ref = find_handle_ref(handle);
+    if (!ref || ref->object != object || ref->type != EffectHandleType::Parameter) return false;
     const auto effect = g_effect_meta.find(object);
-    if (effect == g_effect_meta.end() || !effect->second.parsed || ref->second.index >= effect->second.params.size()) return false;
-    value = effect->second.params[ref->second.index].read_value();
+    if (effect == g_effect_meta.end() || !effect->second.parsed || ref->index >= effect->second.params.size()) return false;
+    value = effect->second.params[ref->index].read_value();
     return true;
 }
 
 bool set_effect_param_value(uint32_t object, uint32_t handle, const uint8_t* data, uint32_t bytes) {
     std::lock_guard lk(g_effect_mu);
-    const auto ref = g_effect_handles.find(handle);
-    if (ref == g_effect_handles.end() || ref->second.object != object || ref->second.type != EffectHandleType::Parameter) return false;
-    auto* effect = ref->second.owner;
-    if (!effect || !effect->parsed || ref->second.index >= effect->params.size()) return false;
-    EffectParam& param = effect->params[ref->second.index];
+    EffectHandleRef* const ref = find_handle_ref(handle);
+    if (!ref || ref->object != object || ref->type != EffectHandleType::Parameter) return false;
+    auto* effect = ref->owner;
+    if (!effect || !effect->parsed || ref->index >= effect->params.size()) return false;
+    EffectParam& param = effect->params[ref->index];
     if (bytes > 0x10000u || (bytes && !data)) return false;
     auto& bytes_out = param.edit_value();
     if (bytes_out.size() < bytes) bytes_out.resize(bytes);
@@ -2016,11 +2249,15 @@ bool set_effect_param_value(uint32_t object, uint32_t handle, const uint8_t* dat
     // rotation between two frames), which saturates the velocity buffer and
     // smears the whole screen. Feed the current matrix as "previous" (zero
     // velocity) unless FEAR2_MOTION_BLUR=1.
+#if defined(__SWITCH2__)
+    const bool keep_blur = visual::motion_blur.load(std::memory_order_relaxed);
+#else
     static const bool keep_blur = std::getenv("FEAR2_MOTION_BLUR") != nullptr;
+#endif
     if (!keep_blur && bytes == 64) {
         auto& m = *effect;
         if (m.clip != ~0u && m.previous_clip != ~0u &&
-            (ref->second.index == m.clip || ref->second.index == m.previous_clip)) {
+            (ref->index == m.clip || ref->index == m.previous_clip)) {
             const auto& current = m.params[m.clip].read_value();
             auto& previous = m.params[m.previous_clip].edit_value();
             if (previous.size() < 64) previous.resize(64);
@@ -2059,11 +2296,11 @@ bool set_effect_param_matrices(uint32_t object, uint32_t handle, const float* da
                                uint32_t count, bool transpose) {
     if (!data || !count) return false;
     std::lock_guard lk(g_effect_mu);
-    const auto ref = g_effect_handles.find(handle);
-    if (ref == g_effect_handles.end() || ref->second.object != object || ref->second.type != EffectHandleType::Parameter) return false;
-    auto* effect = ref->second.owner;
-    if (!effect || !effect->parsed || ref->second.index >= effect->params.size()) return false;
-    EffectParam& param = effect->params[ref->second.index];
+    EffectHandleRef* const ref = find_handle_ref(handle);
+    if (!ref || ref->object != object || ref->type != EffectHandleType::Parameter) return false;
+    auto* effect = ref->owner;
+    if (!effect || !effect->parsed || ref->index >= effect->params.size()) return false;
+    EffectParam& param = effect->params[ref->index];
     if ((param.cls != C_MATRIX_ROWS && param.cls != C_MATRIX_COLUMNS) || !param.rows || !param.columns) return false;
     count = std::min<uint32_t>(count, param.elements ? param.elements : 1u);
     Constant shape{};
@@ -2244,10 +2481,10 @@ uint32_t effect_method_result(uint32_t slot, const Args& a) {
                 std::string name = "?";
                 {
                     std::lock_guard lk(g_effect_mu);
-                    const auto ref = g_effect_handles.find(a[1]);
-                    const auto effect = ref != g_effect_handles.end() ? g_effect_meta.find(ref->second.object) : g_effect_meta.end();
-                    if (effect != g_effect_meta.end() && ref->second.index < effect->second.params.size())
-                        name = effect->second.params[ref->second.index].name;
+                    EffectHandleRef* const ref = find_handle_ref(a[1]);
+                    const auto effect = ref ? g_effect_meta.find(ref->object) : g_effect_meta.end();
+                    if (effect != g_effect_meta.end() && ref->index < effect->second.params.size())
+                        name = effect->second.params[ref->index].name;
                 }
                 char line[192];
                 std::snprintf(line, sizeof line, "effect %08X setvalue %s handle %08X bytes %u first %08X ok %d", self, name.c_str(),
@@ -2401,10 +2638,33 @@ uint32_t effect_method_result(uint32_t slot, const Args& a) {
                 // D3DXFX_DONOTSAVESTATE is bit 0. Capture only when the
                 // caller expects automatic restoration at End.
                 auto sh = g_effects.find(self);
+                const char* why = "unknown";
                 if (sh != g_effects.end() && sh->second.device && a[2] == 0 && !sh->second.saved &&
-                    !sh->second.restoring && !capture_effect_state(sh->second, it->second)) {
+                    !sh->second.restoring && !capture_effect_state(sh->second, it->second, &why)) {
 #if defined(__SWITCH2__)
                     ++d3d9::render_ticks.full;
+                    // Every effect's first Begin precedes its first BeginPass, so
+                    // "preshaders-unparsed" is expected once; report every other
+                    // reason the first time per effect and keep running totals.
+                    static constexpr const char* reasons[] = {"forced","multi-pass","no-pass-shaders",
+                        "preshaders-unparsed","snapshot-unsupported","nested-begin","capture-failed","unknown"};
+                    unsigned reason = 7;
+                    for (unsigned r = 0; r < 7; ++r) if (std::strcmp(why, reasons[r]) == 0) reason = r;
+                    static unsigned totals[8] = {};
+                    static unsigned all = 0;
+                    ++totals[reason];
+                    static std::unordered_set<uint64_t> reported_full;
+                    if (reason != 3 && reported_full.size() < 192 &&
+                        reported_full.insert((uint64_t(self) << 3) | reason).second) {
+                        const auto& tech = it->second.techniques[it->second.current_technique];
+                        rt::log("effect: full restore fallback effect=%08X source=%08X len=%u technique=%u passes=%u gfx=%d reason=%s",
+                                self, it->second.source, it->second.source_length, it->second.current_technique,
+                                unsigned(tech.passes.size()), int(it->second.gfx), why);
+                    }
+                    if (++all % 2000 == 0)
+                        rt::log("effect: full restore totals %u: forced=%u multi-pass=%u no-pass-shaders=%u preshaders-unparsed=%u "
+                                "snapshot-unsupported=%u nested-begin=%u capture-failed=%u unknown=%u",
+                                all, totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6], totals[7]);
 #endif
                     const HRESULT hr = sh->second.device->CreateStateBlock(D3DSBT_ALL, &sh->second.saved);
                     static unsigned reports = 0;
@@ -2575,6 +2835,23 @@ uint32_t dxt_block_bytes(uint32_t fmt) {
 thread_local const char* g_load_fail = "";
 #define LOAD_FAIL(why) do { g_load_fail = (why); return D3DERR_INVALIDCALL; } while (0)
 
+// Honor subrect offsets and padding. Adjacent rows/slices can share a copy.
+static void copy_texture_rows(uint8_t* out,uint64_t dstRow,uint64_t dstSlice,
+                              const uint8_t* src,uint64_t srcRow,uint64_t srcSlice,
+                              size_t bytes,unsigned rows,unsigned depth) {
+    if (dstRow==bytes && srcRow==bytes) {
+        bytes*=rows;
+        rows=1;
+        if (dstSlice==bytes && srcSlice==bytes) {
+            bytes*=depth;
+            depth=1;
+        }
+    }
+    for (unsigned z=0;z<depth;++z)
+        for (unsigned y=0;y<rows;++y)
+            std::memcpy(out+z*dstSlice+y*dstRow,src+z*srcSlice+y*srcRow,bytes);
+}
+
 uint32_t load_surface_from_memory(const Args& a) {
     g_load_fail = "";
     auto* dst=static_cast<IDirect3DSurface9*>(d3d9_host(a[0]));
@@ -2597,9 +2874,9 @@ uint32_t load_surface_from_memory(const Args& a) {
         if (FAILED(dst->LockRect(&lock,nullptr,0))) LOAD_FAIL("dxt lock");
         const uint8_t* src = static_cast<const uint8_t*>(rt::host_ptr(a[3]));
         uint8_t* out = static_cast<uint8_t*>(lock.pBits);
-        for (uint32_t y = 0; y < by; ++y)
-            std::memcpy(out + uint64_t(uint32_t(dr.top)/4 + y)*uint32_t(lock.Pitch) + uint64_t(uint32_t(dr.left)/4)*bb,
-                        src + uint64_t(uint32_t(sr.top)/4 + y)*pitch + uint64_t(uint32_t(sr.left)/4)*bb, uint64_t(bx)*bb);
+        copy_texture_rows(out+uint64_t(dr.top/4)*uint32_t(lock.Pitch)+uint64_t(dr.left/4)*bb,
+                          uint32_t(lock.Pitch),0,src+uint64_t(sr.top/4)*pitch+uint64_t(sr.left/4)*bb,
+                          pitch,0,size_t(bx)*bb,by,1);
         dst->UnlockRect();
         return D3D_OK;
     }
@@ -2612,6 +2889,13 @@ uint32_t load_surface_from_memory(const Args& a) {
     const uint32_t sw=uint32_t(sr.right-sr.left), sh=uint32_t(sr.bottom-sr.top);
     const uint32_t dw=uint32_t(dr.right-dr.left), dh=uint32_t(dr.bottom-dr.top);
     const uint32_t key=a[9];
+    if (!key && sw==dw && sh==dh && a[4]==uint32_t(desc.Format) && lock.Pitch>0) {
+        copy_texture_rows(out+uint64_t(dr.top)*lock.Pitch+uint64_t(dr.left)*db,lock.Pitch,0,
+                          src+uint64_t(sr.top)*pitch+uint64_t(sr.left)*sb,pitch,0,
+                          size_t(dw)*db,dh,1);
+        dst->UnlockRect();
+        return D3D_OK;
+    }
     for(uint32_t y=0;y<dh;++y) for(uint32_t x=0;x<dw;++x) {
         const uint32_t sx=uint32_t(sr.left)+uint32_t(uint64_t(x)*sw/dw), sy=uint32_t(sr.top)+uint32_t(uint64_t(y)*sh/dh);
         const uint8_t* sp=src+uint64_t(sy)*pitch+uint64_t(sx)*sb;
@@ -2648,9 +2932,10 @@ uint32_t load_volume_from_memory(const Args& a) {
         if (FAILED(dst->LockBox(&lock,nullptr,0))) LOAD_FAIL("dxt lock");
         const uint8_t* src = static_cast<const uint8_t*>(rt::host_ptr(a[3]));
         uint8_t* out = static_cast<uint8_t*>(lock.pBits);
-        for (uint32_t z = 0; z < d; ++z) for (uint32_t y = 0; y < by; ++y)
-            std::memcpy(out + uint64_t(uint32_t(db.front)+z)*uint32_t(lock.SlicePitch) + uint64_t(uint32_t(db.top)/4 + y)*uint32_t(lock.RowPitch) + uint64_t(uint32_t(db.left)/4)*bb,
-                        src + uint64_t(uint32_t(sb.front)+z)*slicepitch + uint64_t(uint32_t(sb.top)/4 + y)*rowpitch + uint64_t(uint32_t(sb.left)/4)*bb, uint64_t(bx)*bb);
+        copy_texture_rows(out+uint64_t(db.front)*uint32_t(lock.SlicePitch)+uint64_t(db.top/4)*uint32_t(lock.RowPitch)+uint64_t(db.left/4)*bb,
+                          uint32_t(lock.RowPitch),uint32_t(lock.SlicePitch),
+                          src+uint64_t(sb.front)*slicepitch+uint64_t(sb.top/4)*rowpitch+uint64_t(sb.left/4)*bb,
+                          rowpitch,slicepitch,size_t(bx)*bb,by,d);
         dst->UnlockBox();
         return D3D_OK;
     }
@@ -2663,6 +2948,17 @@ uint32_t load_volume_from_memory(const Args& a) {
     uint8_t* out=static_cast<uint8_t*>(lock.pBits);
     const uint32_t sw=uint32_t(sb.right-sb.left), sh=uint32_t(sb.bottom-sb.top), sd=uint32_t(sb.back-sb.front);
     const uint32_t dw=uint32_t(db.right-db.left), dh=uint32_t(db.bottom-db.top), dd=uint32_t(db.back-db.front);
+    // Only formats known to round-trip through decode_pixel/encode_pixel.
+    // XRGB formats, for example, force the unused byte to 255.
+    if (sw==dw && sh==dh && sd==dd && a[4]==uint32_t(desc.Format) &&
+        (a[4]==21 || a[4]==23) && lock.RowPitch>0 && lock.SlicePitch>0) {
+        copy_texture_rows(out+uint64_t(db.front)*lock.SlicePitch+uint64_t(db.top)*lock.RowPitch+uint64_t(db.left)*dstb,
+                          lock.RowPitch,lock.SlicePitch,
+                          src+uint64_t(sb.front)*slicepitch+uint64_t(sb.top)*rowpitch+uint64_t(sb.left)*srcb,
+                          rowpitch,slicepitch,size_t(dw)*dstb,dh,dd);
+        dst->UnlockBox();
+        return D3D_OK;
+    }
     for(uint32_t z=0;z<dd;++z) for(uint32_t y=0;y<dh;++y) for(uint32_t x=0;x<dw;++x) {
         const uint32_t sx=uint32_t(sb.left)+uint32_t(uint64_t(x)*sw/dw), sy=uint32_t(sb.top)+uint32_t(uint64_t(y)*sh/dh), sz=uint32_t(sb.front)+uint32_t(uint64_t(z)*sd/dd);
         const uint8_t* sp=src+uint64_t(sz)*slicepitch+uint64_t(sy)*rowpitch+uint64_t(sx)*srcb;
@@ -2955,7 +3251,7 @@ STDCALL(d3dx9_40, D3DXLoadVolumeFromMemory, 11) {
     static const bool log = std::getenv("FEAR2_LOG_TEXTURES") != nullptr;
     if (log || hr) rt::log("tex: D3DXLoadVolumeFromMemory dst %08X srcfmt %u pitch %u/%u -> %08X %s", a[0], a[4], a[5], a[6], hr, g_load_fail);
     static int detail = 0;
-    if (detail++ < 40) {
+    if (log && detail++ < 40) {
         // Volume diagnostics: boxes, source sample mean, destination desc and readback mean.
         auto box_str = [](uint32_t p) {
             char b[96];

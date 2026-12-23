@@ -87,8 +87,8 @@ manifest = {
     'size': apk.stat().st_size, 'abi': 'arm64-v8a', 'min_api': 28,
     'renderer': 'Direct3D 11 -> DXVK native -> Android Vulkan',
     'debug_signed': True, 'hardware_tested': False,
-    'assets': '/data/user/0/io.github.fear2recomp/files/FEAR 2',
-    'data': '/data/user/0/io.github.fear2recomp/files/FEAR2Data',
+    'assets': '/data/user/0/com.daniilvinogradov.fear2/files/FEAR 2',
+    'data': '/data/user/0/com.daniilvinogradov.fear2/files/FEAR2Data',
 }
 (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
 print(apk)

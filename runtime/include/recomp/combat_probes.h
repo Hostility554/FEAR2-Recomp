@@ -1,0 +1,20 @@
+#pragma once
+#include "recomp/x86.h"
+#define FRAME_PROBES(X) X(0040C794) X(004202B6) X(004B9910) X(004B9420) X(004FE390) X(005A4B70) X(0060AF1B) X(103413A0) X(10381310) X(1075FBC0) X(0062476E) X(00623BEF) X(0062B894) X(0062506C) X(00624E81) X(00625799) X(0062A515) X(00624C07) X(00624D61) X(0062921B) X(00628EF7) X(00627CF9) X(00628065) X(00627DE1) X(00627D77) X(103814A0) X(103814E0) X(1039F9F0) X(1037FF50) X(1037B570) X(10380F40) X(1039C9F0) X(103B5DF0) X(00622E62) X(00624BA2) X(006230C0) X(006237D0) X(006234DB) X(006233BB) X(00623325) X(0060C3B4) X(1075E490) X(1075EE10) X(1075E270) X(00627B02) X(00624AE8) X(006249A5) X(00613766) X(00618F03) X(0061AB01) X(0061AA38) X(00618F23) X(00618F10) X(00618EC0) X(00618DE4) X(0061AB0B) X(00621381) X(006230A1) X(00622D9C) X(00622D36) X(0060C56F) X(0060C3D0) X(00627A67) X(006278E1) X(0062F932) X(0062F3CA) X(0062ED1A) X(0062E53F) X(0062DF48) X(0062D3AB) X(0062CEE5) X(0062C61D) X(0061B1FA) X(0061370B) X(00618F6E)
+#define SAVE_PHASES(X) X(004194ED) X(004190D9) X(004198F0) X(0041AD8C) X(0041A723) X(004193D2) X(0041AAE2) X(004403F1)
+#define FRAME_ID(a) probe_##a,
+#define SAVE_ID(a) phase_##a,
+enum { FRAME_PROBES(FRAME_ID) probe_count };
+enum { SAVE_PHASES(SAVE_ID) phase_count };
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint64_t fear2_probe_start(void);
+void fear2_probe_finish(unsigned id,uint64_t start);
+void fear2_view_finish(unsigned slot,unsigned pc,unsigned target,uint64_t start);
+void fear2_probe_window(unsigned frame,unsigned frames,int generated);
+void fear2_save_callback(X86* c,unsigned caller,unsigned target);
+void fear2_save_phase(X86* c,unsigned id,void (*fn)(X86*));
+#ifdef __cplusplus
+}
+#endif

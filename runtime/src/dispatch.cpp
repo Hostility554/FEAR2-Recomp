@@ -29,11 +29,17 @@ std::vector<const RecompModule*> g_modules;        // every loaded module (main 
 // COM thunks use a dense 16-byte stride. One atomic pointer per hot
 // address avoids TLS, hashing and collision misses on every device call.
 // Writers hold g_mu. Overrides and overlapping modules use normal lookup.
-constexpr uint32_t dense_base = kThunkBase + 0xC0000;
+// Imports and COM calls occupy separate aligned ranges. Map only the
+// first 2048 entries of each so gaps retain normal module resolution.
+constexpr uint32_t dense_base = kThunkBase;
+constexpr uint32_t com_base = kThunkBase + 0xC0000;
 constexpr uint32_t dense_count = 2048;
-std::atomic<recomp_fn> dense_targets[dense_count]{};
+std::atomic<recomp_fn> dense_targets[2*dense_count]{};
 constexpr bool dense_slot(uint32_t addr) {
-    return addr-dense_base < dense_count*16 && !(addr&15);
+    return !(addr&15) && (addr-dense_base < dense_count*16 || addr-com_base < dense_count*16);
+}
+constexpr uint32_t dense_index(uint32_t addr) {
+    return ((addr >> 4) & (dense_count-1)) + (addr >= com_base ? dense_count : 0);
 }
 const RecompModule* module_containing_locked(uint32_t addr);
 
@@ -65,7 +71,7 @@ void register_thunk(uint32_t addr, recomp_fn fn) {
     std::lock_guard lk(g_mu);
     const auto [it, inserted] = g_thunks.insert_or_assign(addr, fn);
     if (dense_slot(addr) && !g_overrides.count(addr) && !module_containing_locked(addr))
-        dense_targets[(addr-dense_base)>>4].store(fn,std::memory_order_release);
+        dense_targets[dense_index(addr)].store(fn,std::memory_order_release);
     // Misses are never cached. A new thunk in the reserved range cannot
     // change a prior resolution. Replacing one must retire all hot copies.
     if (!inserted || addr < kThunkBase || g_extra.count(addr)) invalidate_cached();
@@ -171,7 +177,7 @@ recomp_fn override_function(uint32_t addr, recomp_fn fn) {
         std::lock_guard lk(g_mu);
         g_overrides[addr] = fn;
         if (dense_slot(addr))
-            dense_targets[(addr-dense_base)>>4].store(nullptr,std::memory_order_release);
+            dense_targets[dense_index(addr)].store(nullptr,std::memory_order_release);
     }
     invalidate_cached();
     return original;
@@ -183,9 +189,12 @@ void register_module(const RecompModule& module) {
         if (m == &module) return;  // idempotent: re-registering the same descriptor is a no-op
     g_modules.push_back(&module);
     if (module.info && uint64_t(module.info->image_base)+module.info->image_size>dense_base) {
-        for (uint32_t i=0;i<dense_count;++i)
-            if (dense_base+i*16-module.info->image_base < module.info->image_size)
-                dense_targets[i].store(nullptr,std::memory_order_release);
+        for (uint32_t base : {dense_base,com_base})
+            for (uint32_t i=0;i<dense_count;++i) {
+                const auto address=base+i*16;
+                if (address-module.info->image_base < module.info->image_size)
+                    dense_targets[dense_index(address)].store(nullptr,std::memory_order_release);
+            }
     }
     invalidate_cached();
 }
@@ -229,16 +238,20 @@ static recomp_fn fill_lookup(uint32_t addr, uint64_t generation) {
 
 // Keep the primary hit in the caller. Cache allocation, retirement and the
 // displaced slot share the same miss path for host calls and guest jumps.
-static inline recomp_fn cached_target(uint32_t addr) {
-    if (dense_slot(addr)) {
-        if (auto fn=dense_targets[(addr-dense_base)>>4].load(std::memory_order_acquire)) return fn;
-    }
+static inline recomp_fn cached_sparse_target(uint32_t addr) {
     const uint64_t generation = g_cache_generation.load(std::memory_order_acquire);
     if (g_cache && g_cache->generation == generation) {
         const auto& hit = slot_for(*g_cache, addr);
         if (hit.addr == addr && hit.fn) return hit.fn;
     }
     return fill_lookup(addr, generation);
+}
+
+static inline recomp_fn cached_target(uint32_t addr) {
+    if (dense_slot(addr)) {
+        if (auto fn=dense_targets[dense_index(addr)].load(std::memory_order_acquire)) return fn;
+    }
+    return cached_sparse_target(addr);
 }
 
 recomp_fn lookup(uint32_t addr) { return cached_target(addr); }
@@ -527,21 +540,43 @@ static void dispatch_with_diagnostics(X86* c, uint32_t target) {
     rt::fatal("call to unknown target 0x%08X (return address 0x%08X)", target, rd32(c->esp));
 }
 
-extern "C" void recomp_call(X86* c, uint32_t target) {
+// Keep the common COM path a leaf tail call on AArch64. TLS access and
+// static initialization both require saving LR if inlined into recomp_call.
+static std::atomic<unsigned char> trace_mode{0}; // unknown, normal, tracing
+#if defined(__GNUC__)
+__attribute__((noinline,cold))
+#endif
+static void initialize_dispatch(X86* c, uint32_t target) {
     static const bool trace = std::getenv("FEAR2_TRACE_FIRE") != nullptr
 #if defined(__SWITCH__)
         || std::getenv("FEAR2_TRACE_LOAD") != nullptr
 #endif
         ;
-    if (!trace && rt::g_call_trace.load(std::memory_order_relaxed) <= 0
+    trace_mode.store(trace ? 2 : 1,std::memory_order_relaxed);
+    recomp_call(c,target);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void dispatch_sparse(X86* c, uint32_t target) {
+    if (auto fn=rt::cached_sparse_target(target)) return fn(c);
+    dispatch_with_diagnostics(c,target);
+}
+
+extern "C" void recomp_call(X86* c, uint32_t target) {
+    const auto mode=trace_mode.load(std::memory_order_relaxed);
+    if (!mode) return initialize_dispatch(c,target);
+    if (mode==1 && rt::g_call_trace.load(std::memory_order_relaxed) <= 0
 #if defined(__SWITCH__)
         && !rt::profile_indirect_enabled.load(std::memory_order_relaxed)
 #endif
     ) {
-        if (recomp_fn fn=rt::cached_target(target)) {
-            fn(c);
-            return;
+        if (rt::dense_slot(target)) {
+            if (auto fn=rt::dense_targets[rt::dense_index(target)].load(std::memory_order_acquire))
+                return fn(c);
         }
+        return dispatch_sparse(c,target);
     }
     dispatch_with_diagnostics(c,target);
 }

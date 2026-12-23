@@ -387,6 +387,56 @@ void watch_metalfx_setting(std::string path) {
     }).detach();
 }
 
+// FEAR2_RESOLUTION=WxH (env.txt): write ScreenWidth/ScreenHeight into the
+// game's settings.cfg before it is read. The in-game display menu reverts a
+// resolution change on Switch without ever calling Reset (2026-12-23 log), so
+// this is the reliable way to pick one. Only the offered modes are accepted.
+void apply_resolution_override(const std::string& path) {
+    const char* value = std::getenv("FEAR2_RESOLUTION");
+    if (!value || !*value) return;
+    unsigned w = 0, h = 0;
+    if (std::sscanf(value, "%ux%u", &w, &h) != 2) {
+        rt::log("platform: FEAR2_RESOLUTION=%s ignored (use WIDTHxHEIGHT)", value);
+        return;
+    }
+    bool offered = false;
+    for (const auto& m : platform::display_modes()) offered |= m.width == w && m.height == h;
+    if (!offered) {
+        rt::log("platform: FEAR2_RESOLUTION=%ux%u is not an offered mode; ignored", w, h);
+        return;
+    }
+    std::string text;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+        std::fclose(f);
+    }
+    // Lines look like: "ScreenWidth" "960.000000"
+    auto set = [&](const char* key, unsigned v) {
+        const std::string tag = std::string("\"") + key + "\"";
+        char line[96];
+        std::snprintf(line, sizeof line, "\"%s\" \"%u.000000\"", key, v);
+        const size_t at = text.find(tag);
+        if (at == std::string::npos) {
+            if (!text.empty() && text.back() != '\n') text += "\r\n";
+            text += std::string(line) + "\r\n";
+            return;
+        }
+        size_t end = text.find_first_of("\r\n", at);
+        if (end == std::string::npos) end = text.size();
+        text.replace(at, end - at, line);
+    };
+    set("ScreenWidth", w);
+    set("ScreenHeight", h);
+    if (std::FILE* o = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(text.data(), 1, text.size(), o);
+        std::fclose(o);
+        rt::log("platform: FEAR2_RESOLUTION set settings.cfg to %ux%u", w, h);
+    } else {
+        rt::log("platform: FEAR2_RESOLUTION could not write %s", path.c_str());
+    }
+}
+
 void* game_main(void*) {
     rt::startup_trace("game_main.begin");
 #if defined(__APPLE__)
@@ -516,6 +566,23 @@ void pump_switch_keys() {
     double sensitivity=1.0;
 #if defined(__SWITCH2__)
     static switch_ui::Controls overlay;
+    // Minus + R: quick GPU capture without opening Quick Settings. Both buttons
+    // stay hidden from the game (and Minus's release action is cancelled)
+    // until both are released.
+    {
+        static bool captureChord=false;
+        constexpr uint64_t chord=HidNpadButton_Minus | HidNpadButton_R;
+        if (active && (buttons & chord)==chord && !captureChord) {
+            captureChord=true;
+            if (shim::request_gpu_dump()) rt::log("controller: Minus+R GPU capture requested");
+            else switch_ui::notice=switch_ui::Busy;
+        }
+        if (captureChord) {
+            if (!(buttons & chord)) captureChord=false;
+            buttons &= ~chord;
+            minus=false;
+        }
+    }
     const bool plusHeld=buttons & HidNpadButton_Plus, minusHeld=buttons & HidNpadButton_Minus;
     int dir=0;
     if (buttons & HidNpadButton_Up) dir=-1;
@@ -570,7 +637,7 @@ void pump_switch_keys() {
     if (suppress) {
         active=false; buttons=0; stick={}; aim={}; minus=usingY=false;
     }
-    sensitivity=switch_ui::look.load()*.01;
+    sensitivity=switch_ui::lookScale();  // LOOK SPEED 100% = 0.75 (2026-12-24)
 #else
     // Plus+Minus together: one GPU frame capture per press, hidden from the game.
     static bool capture_chord = false;
@@ -1130,6 +1197,22 @@ int main(int argc, char** argv) {
         // FEAR2_PROFILE=1, or a file named "profile" in the data folder (iOS has no environment).
         if (std::getenv("FEAR2_PROFILE") || std::filesystem::exists(data + "/profile")) rt::start_profiler();
         setup_pipeline_warmup(data);
+#if defined(__SWITCH2__)
+        // DXVK's native core query reports one CPU here, so new pipelines
+        // compiled on a single worker. Default to three (DXVK runs them at the
+        // lowest priority). FEAR2_DXVK_COMPILER_THREADS=1..6 overrides, 0 leaves
+        // DXVK's own choice; an explicit DXVK_CONFIG in env.txt wins.
+        if (!std::getenv("DXVK_CONFIG")) {
+            int threads = 3;
+            if (const char* e = std::getenv("FEAR2_DXVK_COMPILER_THREADS"))
+                threads = std::clamp(std::atoi(e), 0, 6);
+            if (threads > 0) {
+                const std::string conf = "dxvk.numCompilerThreads = " + std::to_string(threads);
+                setenv("DXVK_CONFIG", conf.c_str(), 1);
+                rt::log("Switch 2: DXVK compiler threads requested: %d", threads);
+            }
+        }
+#endif
     }
     // SDL's GameController (MFi) driver reports some pads (Backbone One) as
     // connected but never delivers their input. Without it, Xbox/PlayStation/
@@ -1182,6 +1265,7 @@ int main(int argc, char** argv) {
     rt::log("Switch DX11: shared saves at %s", vfs::save_dir().c_str());
 #endif
     g_hw_config = data + "/C/Users/Player/Documents/My Games/FEAR2/hardwaresettings/hardware_settings_config.xml";
+    apply_resolution_override(data + "/C/Users/Player/Documents/WBGames/FEAR2/settings.cfg");
 
     rt::startup_trace("startup.guest-memory.begin");
     if (!rt::mem_init()) return 1;

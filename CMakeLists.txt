@@ -287,9 +287,46 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
     add_library(fear2_gen STATIC IMPORTED)
     set_target_properties(fear2_gen PROPERTIES IMPORTED_LOCATION "${_prebuilt_generated}")
   else()
+  if(FEAR2_SWITCH2)
+    include(cmake/combat_probes.cmake)
+    include(cmake/collision_paths.cmake)
+    # 0002-0044 added 2026-12-23: host PC samples put ~25% of main-thread work in these unspecialized chunks.
+    # 26 further low-share chunks (b9efe7ed) gave no gain in a same-fight A/B (heavy 32.7 vs 34.3 FPS): removed.
+    foreach(chunk 0025 0026 0030 0036 0037 0041 0042 0002 0006 0007 0008 0011 0012 0014 0015 0035 0038 0044)
+      fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine ${chunk})
+    endforeach()
+    # Callees of the object loop 00623BEF. High-frequency probes (>150 calls/frame) were removed
+    # 2026-12-23: ~27k probe pairs per heavy frame cost ~1 ms. Chunks stay specialized.
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0047)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0048 0061AB01 0061AB0B)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0049 00621381)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0001)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0005 004202B6)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0024 004B9910 004B9420)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0027)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0028)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0029)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0039 005A4B70)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0046 0060AF1B)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0050 0062476E 00623BEF 0062506C 00624E81 00625799 00624C07 00624D61 0062921B 00628EF7 00627CF9 00628065 00627DE1 00627D77
+        006230C0 00624AE8 006249A5 00622D36 00627A67 006278E1)
+    fear2_profile_chunk(_gen "${FEAR2_GENERATED_DIR}" engine 0051 0062B894 0062A515
+        0062F932 0062F3CA 0062ED1A 0062E53F 0062DF48 0062D3AB 0062CEE5 0062C61D)
+  endif()
   add_library(fear2_gen STATIC ${_gen})
   if(FEAR2_SWITCH2)
-    set_property(SOURCE "${FEAR2_GENERATED_DIR}/src/gen_0002.c"
+    set_property(SOURCE "${_collision_0003}" "${_collision_0004}" "${_collision_0010}"
+        APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/snapshot_calls.h")
+    foreach(_chunk 0009 0013)
+      set_property(SOURCE "${FEAR2_GENERATED_DIR}/src/gen_${_chunk}.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/engine/gen_${_chunk}.c"
+        APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/snapshot_calls.h")
+    endforeach()
+    set_property(SOURCE "${_collision_0003}" "${_collision_0004}"
+      APPEND PROPERTY COMPILE_DEFINITIONS FEAR2_SNAPSHOT_OBJECTS=1)
+    # Path-bound includes must also cover the specialized copies under timed/ (fixed 2026-12-23).
+    set_property(SOURCE "${FEAR2_GENERATED_DIR}/src/gen_0008.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/engine/gen_0008.c"
+      APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/save_checksum.h")
+    set_property(SOURCE "${FEAR2_GENERATED_DIR}/src/gen_0002.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/engine/gen_0002.c"
       APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/save_compress.h")
   endif()
   target_include_directories(fear2_gen PRIVATE "${FEAR2_GENERATED_DIR}/src")
@@ -305,6 +342,19 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
   endif()
   if(FEAR2_TSO)
     target_compile_definitions(fear2_gen PRIVATE RECOMP_TSO=1)
+  endif()
+  # 2026-12-23: plain guest loads everywhere (stores keep release ordering). FAST-only plain loads moved the
+  # FAST/BASE gap from -10.7% to -14.5% and heavy fights to ~40 FPS; membench showed LDAPR costs the same as
+  # LDR in isolation, so the gain is compiler freedom. FORCE so an old cache entry cannot silently win.
+  set(FEAR2_PLAIN_LOADS ON CACHE BOOL "Guest loads are plain loads; stores keep release semantics" FORCE)
+  if(FEAR2_PLAIN_LOADS)
+    target_compile_definitions(fear2_gen PRIVATE RECOMP_PLAIN_LOADS=1)
+  endif()
+  # 2026-12-23 11:10 PM: FAST-only plain stores took heavy fights from ~40 to ~44 FPS (fit 24.4 ms @1200 draws),
+  # stable over 9 min / 11 saves. Now plain stores everywhere too (ordering only via the sync shims).
+  set(FEAR2_PLAIN_STORES ON CACHE BOOL "Guest stores are plain stores (no release ordering)" FORCE)
+  if(FEAR2_PLAIN_STORES)
+    target_compile_definitions(fear2_gen PRIVATE RECOMP_PLAIN_STORES=1)
   endif()
   option(FEAR2_INLINE_GUEST_MEMORY "Inline guest memory operations (CPU experiment)" OFF)
   if(FEAR2_INLINE_GUEST_MEMORY)
@@ -329,8 +379,24 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
       # 446FE7/450836, 4B9910 and the 5894A0/5A4B70 call trees. Keep
       # acquire/release semantics and inline the accessors in these chunks.
       # 48D50E36 also samples 42B775, 1044B860 and 1075FBC0.
+      # 4FE390, 5026C0 and 4E4F70 show up before the first draw.
+      # Limit debug info in large physics chunks to avoid GCC variable tracking.
+      # Hot physics solver and object update trees. Keep strict floating point.
+      if(_source MATCHES "/gen_00(23|24|25|27|29)[.]c$")
+        set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS "-O3")
+      endif()
+      if(_source MATCHES "/gen_00(2[3-9]|30|41|42)[.]c$")
+        set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS "-g1")
+      endif()
+      if(_source MATCHES "/gen_00(01|05|08|11|14|2[1-9]|3[0679]|4[126-9]|5[01])[.]c$")
+        set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/runtime/include/recomp/frame_inline.h")
+        if(_source MATCHES "/gen_002[1-9][.]c$")
+          set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_DEFINITIONS FEAR2_PHYSICS_INLINE=1)
+        endif()
+      endif()
       # Include stream buffers, compression and checksum code for saves.
-      if(_source MATCHES "/gen_00(01|0[34678]|1[01345]|24|3[015-9]|4[5-9]|5[01])[.]c$")
+      # All engine chunks since 2026-12-23 (out-of-line rd32/wr32 were 2.8% of main-thread samples).
+      if(_source MATCHES "/gen_00[0-9][0-9][.]c$")
         set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_INLINE_GUEST_MEMORY=1)
       endif()
     endforeach()
@@ -343,21 +409,56 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
       file(STRINGS "${_fear2_mod_dir}/sources.txt" _fear2_mod_gen)
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fear2_mod_dir}/sources.txt")
       list(TRANSFORM _fear2_mod_gen PREPEND "${_fear2_mod_dir}/")
+      if(FEAR2_SWITCH2 AND _fear2_mod STREQUAL "gameclient")
+        foreach(chunk 0007 0010 0014 0018 0019 0020 0024 0026)
+          fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" client ${chunk})
+        endforeach()
+        fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" client 0006 103413A0)
+        fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" client 0011 10381310)
+        fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" client 0017)
+      elseif(FEAR2_SWITCH2 AND _fear2_mod STREQUAL "clientfx")
+        # Particle/effect render callbacks (10A25570, 10A0C5E0, 10A05260,
+        # 10A2F3C0) dominate the per-object callback site 00622D54 in fights.
+        # Give clientfx the same FAST stack specialization as the other modules
+        # (runtime-gated: CPU MODE BASE uses the original bodies).
+        foreach(chunk 0000 0001 0002)
+          fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" clientfx ${chunk})
+        endforeach()
+      elseif(FEAR2_SWITCH2 AND _fear2_mod STREQUAL "gameserver")
+        foreach(chunk 0021 0022 0025)
+          fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" server ${chunk})
+        endforeach()
+        fear2_profile_chunk(_fear2_mod_gen "${_fear2_mod_dir}" server 0027 1075FBC0 1075E490 1075EE10 1075E270)
+      endif()
       if(FEAR2_SWITCH2 AND FEAR2_INLINE_FRAME_MEMORY)
         foreach(_source IN LISTS _fear2_mod_gen)
-          if((_fear2_mod STREQUAL "gameclient" AND _source MATCHES "/gen_00(05|11|14|16|17|22|24)[.]c$") OR
-             (_fear2_mod STREQUAL "gameserver" AND _source MATCHES "/gen_00(08|17|27)[.]c$"))
+          if(_fear2_mod MATCHES "^(gameclient|clientfx|gameserver)$")
             set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_INLINE_GUEST_MEMORY=1)
           endif()
         endforeach()
       endif()
+      if(FEAR2_SWITCH2 AND FEAR2_INLINE_FRAME_MEMORY)
+        foreach(_source IN LISTS _fear2_mod_gen)
+          if((_fear2_mod STREQUAL "gameclient" AND _source MATCHES "/gen_00(05|06|07|10|11|14|16|17|20|22|24|26)[.]c$") OR
+             (_fear2_mod STREQUAL "gameserver" AND _source MATCHES "/gen_00(02|04|08|11|13|17|21|22|25|27|31|37)[.]c$"))
+            set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/runtime/include/recomp/frame_inline.h")
+          endif()
+        endforeach()
+      endif()
       if(FEAR2_SWITCH2 AND _fear2_mod STREQUAL "gameserver")
-        set_property(SOURCE "${_fear2_mod_dir}/src/gen_0017.c"
-          APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/checkpoint_calls.h")
+        set_property(SOURCE "${_fear2_mod_dir}/src/gen_0008.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/server/gen_0008.c"
+          APPEND PROPERTY COMPILE_DEFINITIONS FEAR2_SAVE_COMPONENTS=1)
+        set_property(SOURCE "${_fear2_mod_dir}/src/gen_0017.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/server/gen_0017.c"
+          APPEND PROPERTY COMPILE_DEFINITIONS FEAR2_CHECKPOINT_SEQUENCE=1)
+        foreach(_chunk 0004 0008 0011 0017 0021 0022 0031)
+          set_property(SOURCE "${_fear2_mod_dir}/src/gen_${_chunk}.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/server/gen_${_chunk}.c"
+            APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/kernel32/checkpoint_calls.h")
+        endforeach()
       endif()
       if(FEAR2_SWITCH2 AND _fear2_mod STREQUAL "gameclient")
         set_property(SOURCE "${_fear2_mod_dir}/src/gen_0005.c"
           "${_fear2_mod_dir}/src/gen_0016.c" "${_fear2_mod_dir}/src/gen_0022.c"
+          "${CMAKE_CURRENT_BINARY_DIR}/timed/client/gen_0005.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/client/gen_0016.c" "${CMAKE_CURRENT_BINARY_DIR}/timed/client/gen_0022.c"
           APPEND PROPERTY COMPILE_OPTIONS "-include" "${CMAKE_SOURCE_DIR}/shims/input/aim_calls.h")
       endif()
       add_library(fear2_gen_${_fear2_mod} STATIC ${_fear2_mod_gen})
@@ -366,6 +467,12 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
       target_compile_options(fear2_gen_${_fear2_mod} PRIVATE -w -O2 -fno-strict-aliasing)
       if(FEAR2_TSO)
         target_compile_definitions(fear2_gen_${_fear2_mod} PRIVATE RECOMP_TSO=1)
+      endif()
+      if(FEAR2_PLAIN_LOADS)
+        target_compile_definitions(fear2_gen_${_fear2_mod} PRIVATE RECOMP_PLAIN_LOADS=1)
+      endif()
+      if(FEAR2_PLAIN_STORES)
+        target_compile_definitions(fear2_gen_${_fear2_mod} PRIVATE RECOMP_PLAIN_STORES=1)
       endif()
       list(APPEND FEAR2_SATELLITE_TARGETS fear2_gen_${_fear2_mod})
     else()
@@ -451,7 +558,7 @@ if(EXISTS "${FEAR2_GENERATED_DIR}/sources.txt")
   else()
   if(FEAR2_IOS)
     # App bundle; signing with entitlements is done by tools/scripts/package_ios.sh.
-    set(FEAR2_BUNDLE_ID "io.github.fear2recomp" CACHE STRING "iOS bundle identifier")
+    set(FEAR2_BUNDLE_ID "com.daniilvinogradov.fear2recomp" CACHE STRING "iOS bundle identifier")
     add_executable(fear2 MACOSX_BUNDLE platform/sdl/sdl_main.cpp platform/apple/text_prompt.mm platform/apple/cloud_saves.mm platform/apple/metalfx.mm)
     set_target_properties(fear2 PROPERTIES
       MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/platform/apple/Info.plist.in"

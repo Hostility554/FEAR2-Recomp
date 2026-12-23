@@ -80,6 +80,11 @@ constexpr uint32_t route(uint32_t id) {
 std::atomic<uint32_t> g_seen{0};
 uint32_t g_routes = 0, g_sample_routes = 0, g_pending = 0, g_held = 0;
 uint32_t g_down = 0, g_before = 0, g_reported = 0;
+// Buttons held when the engine reset the input devices (e.g. on a render mode
+// change). They stay invisible until released, so a held A cannot re-fire as
+// a new press - this is what instantly answered (and reverted) the display
+// options' confirmation dialog after Apply.
+uint32_t g_latched = 0;
 
 // GameClient 1042C8C0 reads three float CVars while building a shot.
 // Scope the override to these return addresses, leaving the global values,
@@ -228,6 +233,8 @@ void dev_poll(X86* c) {
             g_cur[16] = lx; g_cur[17] = ly;
             g_cur[18] = rx; g_cur[19] = ry;
             g_down = g_pending | g_held;
+            g_latched &= g_held;
+            g_down &= ~g_latched;
             const float directions[] = {-lx, lx, ly, -ly};
             for (unsigned i = 0; i < 4; ++i) {
                 const uint32_t mask = bit(16 + i);
@@ -283,7 +290,10 @@ void dev_reset(X86* c) {
         std::lock_guard lk(g_mu);
         std::memset(g_cur, 0, sizeof g_cur);
         std::memset(g_prev, 0, sizeof g_prev);
-        g_down = g_before = g_held = g_pending = 0;
+        // Keep the physical held state (so the next sample does not see a new
+        // press) and latch what is held until it is released.
+        g_latched = g_held | g_down;
+        g_down = g_before = g_pending = 0;
     }
     c->esp += 4;
 }
@@ -335,7 +345,7 @@ EnginePadRoutes set_engine_pad_state(const EnginePadState& s) {
     g_input = s;
     g_sample_routes = g_routes;
     if (!s.connected) {
-        g_pending = g_held = 0;
+        g_pending = g_held = g_latched = 0;
         g_slow_until = {};
         return {};
     }
@@ -533,6 +543,43 @@ void depth_bias_index_hook(X86* c) {
 }
 }  // namespace
 
+namespace {
+// Display mode diagnostics: the options menu's resolution change reverts on
+// Switch without reaching IDirect3DDevice9::Reset. SetRenderMode (00407824,
+// reached through ILTClient) saves the current RMode, asks the renderer to
+// switch through the pointer at 0x6F75E8 and restores the old mode when that
+// returns false. Log the request, the renderer function and both results.
+recomp_fn g_set_render_mode = nullptr, g_renderer_switch = nullptr;
+uint32_t g_renderer_switch_addr = 0;
+void renderer_switch_hook(X86* c) {
+    const uint32_t mode = rd32(c->esp + 4);
+    rt::log("display: renderer switch %08X request %ux%u bpp %u windowed-byte %u", g_renderer_switch_addr,
+            rd32(mode + 0x84), rd32(mode + 0x88), rd32(mode + 0x8C), unsigned(rd8(mode)));
+    g_renderer_switch(c);
+    rt::log("display: renderer switch result al=%u", unsigned(c->eax & 0xFF));
+}
+void set_render_mode_hook(X86* c) {
+    const uint32_t mode = rd32(c->esp + 4);
+    const uint32_t target = rd32(0x6F75E8u);
+    rt::log("display: SetRenderMode %ux%u bpp %u caller %08X renderer-switch %08X", rd32(mode + 0x84), rd32(mode + 0x88),
+            rd32(mode + 0x8C), rd32(c->esp), target);
+    if (target && !g_renderer_switch && rt::lookup(target)) {
+        g_renderer_switch_addr = target;
+        g_renderer_switch = rt::override_function(target, renderer_switch_hook);
+    }
+    g_set_render_mode(c);
+    rt::log("display: SetRenderMode result %u (0 ok, 0x30 restored old mode, 0x48 kept same mode)", c->eax);
+}
+}  // namespace
+
+void install_display_trace() {
+    static bool done = false;
+    if (done || !rt::lookup(0x00407824u)) return;
+    done = true;
+    g_set_render_mode = rt::override_function(0x00407824u, set_render_mode_hook);
+    rt::log("display: SetRenderMode trace %s", g_set_render_mode ? "installed" : "unavailable");
+}
+
 void install_depth_bias_trace() {
     static bool done = false;
     if (done) return;
@@ -546,6 +593,7 @@ void install_depth_bias_trace() {
 // Called once after the modules are loaded and linked.
 void install_engine_gamepad() {
     if (std::getenv("FEAR2_TRACE_BIAS")) install_depth_bias_trace();
+    install_display_trace();
     if (g_original_init) return;
     const char* enabled = std::getenv("FEAR2_NATIVE_PAD");
     if (enabled && !std::strcmp(enabled, "0")) return;

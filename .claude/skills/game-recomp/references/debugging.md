@@ -2,7 +2,7 @@
 
 ## Method
 
-1. **Get the evidence first.** That means the log (`dirt2.log` plus `dirt2.prev.log`), the crash registers, the host backtrace with `f_<addr>` frames, and the last lines before the crash. Don't change code before reading them.
+1. **Get the evidence first.** That means the log (`fear2.log` plus `fear2.prev.log`), the crash registers, the host backtrace with `f_<addr>` frames, and the last lines before the crash. Don't change code before reading them.
 2. **Isolate by layer** when output is wrong: decoder → raw API → translation layer standalone → game. Build a small harness for each layer (`tests/video`, `tests/dxvk_smoke`).
 3. **Measure the symptom** with a number that will tell you when it's fixed: black frames per N in a recording, fps, draw-time compile count, bytes that differ.
 4. **Find the writer** of corrupt memory with a guest write-watch, not by inspection.
@@ -21,12 +21,12 @@
 | `--check-esp` | Stack imbalance per function |
 | `MTL_DEBUG_LAYER=1`, lldb | Metal validation; host backtraces of Metal asserts |
 | `DXVK_PIPELINE_TIMING`, `DXVK_LOG_PATH` | Stutter metric; DXVK logs in the data folder |
-| `DIRT2_INPUT_SCRIPT` + `DIRT2_SCREENSHOT_DIR/_EVERY` | Scripted, headless runs that check menus and rendering by screenshot (BMP → `sips -s format png -Z 900`) |
+| `FEAR2_INPUT_SCRIPT` + `FEAR2_SCREENSHOT_DIR/_EVERY` | Scripted, headless runs that check menus and rendering by screenshot (BMP → `sips -s format png -Z 900`) |
 | `xcrun devicectl device copy from` | Pull logs from the device |
 | Screen recording + per-frame analysis | Flicker that the back buffer doesn't show |
 
 **Scripted-run pattern:**
-- Copy the user's data folder to a scratch directory (`DIRT2_DATA_DIR`).
+- Copy the user's data folder to a scratch directory (`FEAR2_DATA_DIR`).
 - Launch with a script and a time limit, then `kill -INT`, then `kill -9`.
 - Map a time to a frame number through the fps log lines.
 - Note that a copied profile resumes where it was saved, and user input in the window mixes into the run.

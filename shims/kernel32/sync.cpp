@@ -480,6 +480,98 @@ STDCALL(kernel32, LeaveCriticalSection, 1) {
     return 0;
 }
 
+#if defined(__SWITCH2__)
+#include "stream_word.h"
+#include "snapshot_fast.h"
+std::atomic<X86*> checkpoint_writer{nullptr};
+snapshot::Counts snapshot_counts; // Owned by checkpoint_writer throughout the synchronous snapshot.
+template<class Fn> static bool with_stream_lock(uint32_t stream,Fn append) {
+    if (!rt::checkpoint_span(stream,44)) return false;
+    const uint32_t cs=stream+20;
+    // Keep lock creation, contention, recursion and node changes in the guest.
+    const auto slot=rd32(cs+16);
+    if (!slot || slot>g_cs_count.load(std::memory_order_acquire)) return 0;
+    auto* lock=g_cs[slot-1].load(std::memory_order_acquire);
+    if (!lock) return 0;
+    std::unique_lock guard(lock->m,std::try_to_lock);
+    return guard && !rd32(cs+8) && !rd32(cs+12) && append();
+}
+static bool append_locked(uint32_t stream, uint32_t word) {
+    return with_stream_lock(stream,[&]{return append_raw_word(stream,word);});
+}
+static bool original_words() {
+    static const bool original=std::getenv("FEAR2_ORIGINAL_STREAM_WORDS")!=nullptr;
+    return original || shim::trace_enabled();
+}
+extern "C" int fear2_stream_word(X86* c) {
+    if (original_words() || rd32(c->esp+8)!=32) return 0;
+    const auto word=rd32(c->esp+4);
+    if (!append_locked(c->ecx,word)) return 0;
+    c->ecx=word; c->eax=1; c->esp+=12;
+    if (checkpoint_writer.load(std::memory_order_relaxed)==c)
+        ++snapshot_counts.words;
+    return 1;
+}
+
+static bool snapshot_active(X86* c) {
+    if (checkpoint_writer.load(std::memory_order_relaxed)!=c) return false;
+    static const bool disabled=std::getenv("FEAR2_ORIGINAL_SNAPSHOT")!=nullptr;
+    return !disabled && !original_words();
+}
+extern "C" int fear2_snapshot_fields(X86* c,int reference) {
+    if (!snapshot_active(c)) return 0;
+    if (!snapshot::pack_fields(c,reference!=0,[](uint32_t stream,const uint32_t* words,
+            unsigned n,uint32_t src,unsigned length,uint32_t writer){
+        if (!with_stream_lock(stream,[&]{return snapshot::append_group(stream,words,n,src,length,writer);}))
+            return false;
+        snapshot_counts.words+=n;
+        return true;
+    })) return 0;
+    if (reference) ++snapshot_counts.references;
+    else ++snapshot_counts.strings;
+    return 1;
+}
+extern "C" int fear2_snapshot_bits(X86* c) {
+    if (!snapshot_active(c)) return 0;
+    if (!snapshot::pack(c,[](uint32_t stream,uint32_t value){
+        if (!append_locked(stream,value)) return false;
+        ++snapshot_counts.words;
+        return true;
+    })) return 0;
+    ++snapshot_counts.fields;
+    return 1;
+}
+extern "C" int fear2_server_bits(X86* c) {
+    if (!fear2_snapshot_bits(c)) return 0;
+    ++snapshot_counts.direct;
+    return 1;
+}
+extern "C" int fear2_snapshot_vector(X86* c) {
+    if (!snapshot_active(c) || !snapshot::write_vector(c)) return 0;
+    ++snapshot_counts.vectors;
+    snapshot_counts.writes+=3;
+    return 1;
+}
+extern "C" int fear2_snapshot_write(X86* c) {
+    if (!snapshot_active(c) || !snapshot::write(c)) return 0;
+    ++snapshot_counts.writes;
+    return 1;
+}
+extern "C" int fear2_private_message(X86* c) {
+    if (!snapshot_active(c) || !snapshot::private_message(c)) return 0;
+    snapshot_counts.read_bytes+=(rd32(c->ecx+8)+7)/8;
+    return 1;
+}
+extern "C" int fear2_snapshot_prefix(X86* c) {
+    if (!snapshot_active(c)) return 0;
+    snapshot_counts.read_bytes+=snapshot::prefix(c);
+    const auto bits=rd32(c->esp+8);
+    if (!snapshot::finish(c)) return 0;
+    snapshot_counts.read_bytes+=(bits+7)/8;
+    return 1;
+}
+#endif
+
 // ---- interlocked (guest memory is host memory) ----
 STDCALL(kernel32, InterlockedIncrement, 1) {
     return __atomic_add_fetch(reinterpret_cast<uint32_t*>(rt::host_ptr(a[0])), 1, __ATOMIC_SEQ_CST);
@@ -515,12 +607,29 @@ STDCALL(kernel32, TlsFree, 1) {
     g_tls_used &= ~(1ull << (a[0] & 63));
     return 1;
 }
+#if defined(__SWITCH2__)
+extern "C" { unsigned char fear2_tls_direct=0; }
+#endif
 STDCALL(kernel32, TlsGetValue, 1) {
+#if defined(__SWITCH2__)
+    static const bool direct=[] {
+        if (!shim::trace_enabled() && !std::getenv("FEAR2_ORIGINAL_PHYSICS_TLS"))
+            __atomic_store_n(&fear2_tls_direct,1,__ATOMIC_RELAXED);
+        return true;
+    }();
+    (void)direct;
+#endif
     // The engine repeatedly queries the same thread's allocator in a frame.
     // Resolve the TEB once for both LastError and the requested slot.
     const uint32_t index=a[0];
     if (index >= 64) return 0;
+#if defined(__SWITCH2__)
+    // thread.cpp initializes FS from this thread's TEB. Host-built
+    // temporary contexts can have no FS, so retain the TLS lookup there.
+    const uint32_t teb=c->fs_base ? c->fs_base : rt::current_teb();
+#else
     const uint32_t teb=rt::current_teb();
+#endif
     if (!teb) return 0;
     wr32(teb + 0x34, 0);
     return rd32(teb + 0xE10 + 4 * index);

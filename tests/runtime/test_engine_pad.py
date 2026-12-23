@@ -67,21 +67,27 @@ void f_103AD580(X86* c){c->eax=rd32(0x56500); c->esp+=8;}
     run("g++", "-std=gnu++17", "-I.", "-I../../runtime/include", "-I../../shims/input",
         "../../tests/runtime/test_engine_pad.cpp", "../../shims/input/engine_gamepad.cpp",
         "devices.o", "-o", "test.exe")
-    for setting, expected in [(None, 95), ("0", 0), ("50", 50), ("60", 60), ("120", 100), ("bad", 95)]:
+    # "L<n>" = new FEAR2_AIM_ASSIST_LEVEL preset; numbers = legacy FEAR2_AIM_ASSIST_PERCENT (kept exact).
+    for setting, expected in [(None, 40), ("0", 0), ("50", 50), ("60", 60), ("120", 100), ("bad", 40), ("L2", 95)]:
+        # LOW (L0) is covered by the overlay checks (15%, tracking off); its camera has no tracking to test.
         env = os.environ.copy()
         env.pop("FEAR2_AIM_ASSIST_PERCENT", None)
         env.pop("FEAR2_NATIVE_PAD", None)
         env.pop("FEAR2_DISABLE_AIM_SLOWDOWN", None)
-        for key in ["FEAR2_AIM_TRACKING", "FEAR2_FPS_COUNTER", "FEAR2_LOOK_PERCENT", "FEAR2_FRAME_GENERATION"]:
+        for key in ["FEAR2_AIM_ASSIST_LEVEL", "FEAR2_LOOK_SPEED", "FEAR2_AIM_TRACKING", "FEAR2_FPS_COUNTER", "FEAR2_LOOK_PERCENT", "FEAR2_FRAME_GENERATION","FEAR2_CPU_DETAIL","FEAR2_NATIVE_PHYSICS","FEAR2_ORIGINAL_COLLISION","FEAR2_CPU_MODE","FEAR2_GPU_CLOCK_MHZ","FEAR2_MOTION_BLUR","FEAR2_PHYSICS_RATE","FEAR2_PHYSICS_THREADS"]:
             env.pop(key, None)
         env["FEAR2_DATA_DIR"] = "."
         (path / "input-route.bin").write_bytes(b"invalid")
         config = path / "env.txt"
         config.write_text("# retain\nRECOMP_TRACE=0\nFEAR2_AIM_ASSIST_PERCENT=60")
-        if setting is not None:
+        if setting is not None and setting.startswith("L"):
+            env["FEAR2_AIM_ASSIST_LEVEL"] = setting[1:]
+        elif setting is not None:
             env["FEAR2_AIM_ASSIST_PERCENT"] = setting
         subprocess.run([path / "test.exe", str(expected)], env=env, cwd=path, check=True)
         lines = config.read_text().splitlines()
         assert lines[:2]==["# retain", "RECOMP_TRACE=0"]
-        assert lines[2:]==[f"FEAR2_AIM_ASSIST_PERCENT={expected}", "FEAR2_AIM_TRACKING=1",
-                          "FEAR2_LOOK_PERCENT=100", "FEAR2_FPS_COUNTER=1", "FEAR2_FRAME_GENERATION=1"], lines
+        level = 0 if expected <= 27 else 1 if expected <= 67 else 2
+        assert lines[2:]==[f"FEAR2_AIM_ASSIST_LEVEL={level}",
+                          "FEAR2_LOOK_SPEED=100", "FEAR2_FPS_COUNTER=1",
+                          "FEAR2_NATIVE_PHYSICS=1", "FEAR2_CPU_DETAIL=1", "FEAR2_CPU_MODE=1", "FEAR2_GPU_CLOCK_MHZ=0", "FEAR2_MOTION_BLUR=0", "FEAR2_PHYSICS_RATE=0", "FEAR2_PHYSICS_THREADS=0"], lines
