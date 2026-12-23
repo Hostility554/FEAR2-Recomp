@@ -22,6 +22,16 @@ The engine is split over several modules, and each is lifted separately and link
 
 Based on [Dirt-2-Recomp](https://github.com/XITRIX/Dirt-2-Recomp) by XITRIX: the recompiler, runtime and much of the shim layer come from that project.
 
+## Screenshots
+
+Captured from the port running on a real Switch 2.
+
+![F.E.A.R. 2 title screen with Switch button prompt](docs/images/title.jpg)
+
+| Courtyard | Lobby |
+|---|---|
+| ![Fountain courtyard gameplay](docs/images/courtyard.jpg) | ![Lobby gameplay](docs/images/lobby.jpg) |
+
 ## Status
 
 **Playable on real Switch 2 hardware.** Levels load and render lit. Combat, physics, audio, saves and controller input (with Switch button prompts and optional aim assist) all work. It runs at about 30–35 FPS at 2560x1440 internal resolution, with dips in heavy combat and a short hitch at checkpoints.
@@ -155,7 +165,7 @@ The game creates these files and folders in `sdmc:/switch/fear2/`:
 
 Joy-Con / Pro Controller work out of the box, using a console-style layout. In menus, the left stick and D-pad navigate, **B** confirms and **A** goes back. **Minus** opens the PDA in gameplay.
 
-**Plus + Minus** opens the Quick Settings panel. It has aim assist strength, look speed, an FPS counter, optional frame generation, input record/replay and GPU capture. Settings save when the panel closes.
+**Plus + Minus** opens the Quick Settings panel. It has aim assist strength, look speed, an FPS counter, optional frame generation, input record/replay and GPU capture. Settings save when the panel closes. The v0.1.2 pre-release also adds **CPU Mode**: FAST (default), BASE (try this if FAST causes problems) and TURBO (FAST with lower lighting quality; some lights may disappear).
 
 ## Debugging
 
