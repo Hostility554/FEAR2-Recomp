@@ -336,8 +336,13 @@ bool engine_pad_gameplay() {
     std::lock_guard lk(g_mu);
     // Start/continue also poll Space and sometimes Fire. Movement or
     // use/reload distinguishes a playable scene from those UI bindings.
+    // 2026-12-24: melee (right mouse, 1001) too - grab/struggle prompts lock movement and poll only melee; treating
+    // them as a menu made A send Esc (pause) instead of the right click. Menus never poll the right mouse button.
+    // Any gameplay-only action counts (locked-control scenes may poll just one of them). Space (32) and Fire (1000)
+    // are excluded because the start/continue screens poll them; Tab (9) and wheel (1005) can be UI too.
     constexpr auto actions = route('W') | route('A') | route('S') | route('D') |
-                             route('E') | route('R');
+                             route('E') | route('R') | route(1001) | route(1002) | route(16) | route(17) |
+                             route(18) | route('C') | route('F') | route('Z') | route('X') | route('G');
     return (g_routes & actions) != 0;
 }
 EnginePadRoutes set_engine_pad_state(const EnginePadState& s) {

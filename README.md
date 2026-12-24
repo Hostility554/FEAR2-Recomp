@@ -36,12 +36,23 @@ Captured from the port running on a real Switch 2.
 
 **Playable on real Switch 2 hardware.** Levels load and render lit. Combat, physics, audio (including complete dialogue lines), saves and controller input (with Switch button prompts and aim assist presets) all work. On Maximum settings at 1280x720 it averages about 50 FPS in normal play and about 40-45 FPS in the heaviest fights, with a short hitch at checkpoints.
 
-Known issues: lighting is too dark and red, motion blur uses a stopgap, bullet holes show a placeholder texture, and some FX inherit the wrong depth bias. See [HANDOVER.md](HANDOVER.md) for the full list and [docs/STATUS.md](docs/STATUS.md) for milestones.
+Known issues: lighting is too dark and red, motion blur uses a stopgap, bullet holes show a placeholder texture, some FX inherit the wrong depth bias, light cones (e.g. torches) can show through closed doors, and the grab-struggle prompt shows a PC mouse icon (press **A**). See [HANDOVER.md](HANDOVER.md) for the full list and [docs/STATUS.md](docs/STATUS.md) for milestones.
+
+### What's new in v0.2.0
+
+- **Dialogue plays to the end.** Spoken lines were losing their last words: the MP3 dialogue streams dropped their final 0.7-1.1 s in the ACM decoder, and some lines were stopped early by the game. Both are fixed (`FEAR2_DIALOGUE_GUARD=0` turns the early-stop guard off).
+- **Faster.** About 50 FPS in normal play and 40-45 FPS in the heaviest fights on Maximum at 1280x720 (was ~30). Plain guest memory access, wider FAST code specialization, native physics shortcuts and an effect-handle cache.
+- **Aim assist presets.** One AIM ASSIST setting (LOW / STANDARD / HIGH) replaces the old percentage and SNAP AND TRACK options.
+- **Look speed rescaled.** 100% now equals the old 75%, with a 10-200% range.
+- **Controls match the Xbox 360 layout at all times.** Locked-control moments (e.g. grab struggles) no longer switch the buttons to the menu layout, so **A** (melee) breaks free instead of pausing.
+- **Simpler Quick Settings.** Development options (CPU MODE, NATIVE PHYSICS, CPU PROFILING) are now always on, and frame generation was removed.
 
 ## Layout
 
 ```
 tools/recomp/   host-side recompiler (PE loader, analysis, C code generator)
+tools/          code-specialization passes (fast_stack, relax_loads, x87_local) and log/profile analysis scripts
+cmake/          build-time patches applied to the generated code (FAST variants, probes, fixes)
 runtime/        guest CPU context, memory, dispatch, SEH, threads, multi-module loader
 shims/          per-DLL import implementations (d3d9, d3dx9, kernel32, user32, msvcr80, ...)
 platform/       SDL3 host and Switch / Switch 2 glue
@@ -119,6 +130,8 @@ To check your toolchain and the GPU/audio path without game data, run `-Target p
 
 You need the NRO (from [Releases](https://github.com/Hostility554/FEAR2-Recomp/releases), or your own build) and **your own Steam copy of F.E.A.R. 2 (PC v1.1)**. The SD card needs about 13.5 GB free; FAT32 and exFAT both work.
 
+**Updating an existing install:** download `FEAR2-switch2-<version>.zip`, extract it to the SD card root and replace `switch/fear2/FEAR2.nro`. Your game data, saves and settings stay.
+
 1. **Remove the Steam DRM.** Open `FEAR2.exe` from your game folder in [Steamless](https://github.com/atom0s/Steamless) and click **Unpack File**. This writes `FEAR2.exe.unpacked.exe` next to it and leaves the original alone.
 2. **Run the setup script.** It needs [Python 3.8+](https://www.python.org/downloads/) and nothing else.
 
@@ -159,18 +172,45 @@ The game creates these files and folders in `sdmc:/switch/fear2/`:
 
 - `fear2.log` / `fear2.prev.log`: logs. Read these first if something goes wrong.
 - `C/Users/Player/Documents/...`: settings and saves.
-- `env.txt` (optional): `KEY=VALUE` runtime switches, e.g. `FEAR2_AIM_ASSIST_LEVEL=1` (0 LOW, 1 STANDARD, 2 HIGH), `FEAR2_LOOK_SPEED=100`, `RECOMP_TRACE=1`.
+- `env.txt` (optional): `KEY=VALUE` runtime switches, e.g. `FEAR2_AIM_ASSIST_LEVEL=1` (0 LOW, 1 STANDARD, 2 HIGH), `FEAR2_LOOK_SPEED=100` (10-200), `FEAR2_FPS_COUNTER=1`, `RECOMP_TRACE=1`. Quick Settings writes the first three for you. Older `FEAR2_AIM_ASSIST_PERCENT`, `FEAR2_AIM_TRACKING` and `FEAR2_LOOK_PERCENT` values are read once and replaced on the next save.
 
 ### Controls
 
-Joy-Con / Pro Controller work out of the box, using a console-style layout. In menus, the left stick and D-pad navigate, **B** confirms and **A** goes back. **Minus** opens the PDA in gameplay.
+Joy-Con / Pro Controller work out of the box. The layout matches the Xbox 360 version button-for-button by position (Switch B/A/Y/X sit where Xbox A/B/X/Y are). In-game prompts name the Switch buttons.
 
-**Plus + Minus** opens the Quick Settings panel: **AIM ASSIST** (LOW / STANDARD / HIGH - shot assist, ZL snap and target tracking in one preset), **LOOK SPEED** (10-200%, 100% in the middle), FPS counter, controller, motion blur, AUTO TEST (benchmark), MARK ISSUE (log marker) and GPU capture. Settings save when the panel closes.
+| Switch | Action | Switch | Action |
+|---|---|---|---|
+| Left stick | Move | Right stick | Look |
+| L stick click | Sprint | R stick click | Crouch |
+| ZL | Aim (iron sights) | ZR | Fire |
+| L | Weapon wheel (tap: previous weapon) | R | Grenade (hold to cook) |
+| B | Jump | A | Melee |
+| Y | Tap: reload, hold: use | X | Reflex (slow motion) |
+| D-pad up | Flashlight | D-pad down | Medkit |
+| D-pad left | Next grenade | D-pad right | Next weapon |
+| Minus | PDA | Plus | Pause |
+
+Melee combos work as on console (jump or slide, then melee). In menus the left stick and D-pad navigate, **B** confirms, **A** goes back and **ZR** clicks the cursor.
+
+**Plus + Minus** opens the Quick Settings panel (the only Switch-specific control). Settings save when the panel closes.
+
+| Setting | What it does |
+|---|---|
+| AIM ASSIST | **LOW**: slight bullet assist only. **STANDARD** (default): console-style - moderate bullet assist, ZL snaps to enemies near the crosshair, gentle tracking and slowdown on target. **HIGH**: strongest snap, tracking and assist. |
+| LOOK SPEED | Right-stick speed, 10-200%. 100% (the middle of the bar) is the default. |
+| FPS COUNTER | Frame rate, CPU/GPU clocks, temperature and battery. |
+| CONTROLLER | Turns controller input to the game off (overlay stays active). |
+| MOTION BLUR | Raw engine motion blur (off uses a stopgap). |
+| AUTO TEST | One-button benchmark; play until it says DONE, then send the log. |
+| MARK ISSUE | Adds a numbered marker to the log at that moment. |
+| GPU DUMP | Captures one frame for graphics debugging (about 20 s). |
 
 ## Debugging
 
 - The homebrew loader does not report hard CPU faults. If the log stops with no `FATAL` line, the game crashed silently. Disassemble from the last logged return address with `recomp disasm <exe> <hex addr> [count]`. `RECOMP_TRACE=1` logs every shim call's return address.
 - `recomp analyze <exe> --out generated` writes `generated/analysis.md`, with function coverage, jump tables and import call sites.
+- For bug reports, press **MARK ISSUE** in Quick Settings right after the problem and attach `sdmc:/switch/fear2/fear2.log`. **GPU DUMP** (or Minus + R) saves a frame to `sdmc:/switch/fear2/gpu-dumps/` for graphics problems.
+- Performance: `tools/scripts/analyze_fear2_log.py fear2.log` summarizes FPS by scene load; `FEAR2_PROFILE_PC=1` with `FEAR2_PROFILE_PC_TID=260` and `FEAR2_PROFILE_STACK=1` in `env.txt` samples the main thread (`tools/scripts/symbolize_prof_pc.py` ranks the samples).
 - More detail: [HANDOVER.md](HANDOVER.md) (pitfalls, runtime switches, open issues), [docs/DEVLOG.md](docs/DEVLOG.md) (hardware-test log), [docs/SWITCH2.md](docs/SWITCH2.md) (toolchain and memory backend).
 
 ## Legal
